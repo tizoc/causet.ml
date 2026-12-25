@@ -613,9 +613,12 @@ let message_binding ~loc ~name ~prefix ~kind ~level ~fields ~no_pp (td : type_de
         let fields_fn =
           match (fields, td.ptype_kind) with
           | None, _ -> None
-          | Some e, Ptype_record labels ->
-              let pat, rhs = logged_fields ~loc labels (parse_fields e) in
-              Some (match_value ~loc ty_expr [ B.case ~lhs:pat ~guard:None ~rhs ])
+          | Some e, Ptype_record labels -> (
+              match parse_fields e with
+              | [] -> None
+              | logged ->
+                  let pat, rhs = logged_fields ~loc labels logged in
+                  Some (match_value ~loc ty_expr [ B.case ~lhs:pat ~guard:None ~rhs ]))
           | Some e, _ ->
               Location.raise_errorf ~loc:e.pexp_loc "logged fields name a record's fields"
         in

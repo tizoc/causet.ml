@@ -231,6 +231,9 @@ type link_action =
   | Link of peer_action [@nested]
 [@@deriving message ~name:"link.action" ~fields:(display addr, id = peer)]
 
+(* [()] lists no field, on a record as on a constructor. *)
+type unlogged = { hidden : int } [@@deriving message ~name:"unlogged" ~fields:()]
+
 let a_variants_log_fields_are_logged_by_the_constructors_that_have_them () =
   let check what expected action =
     Alcotest.(check (list (pair string string)))
@@ -241,7 +244,10 @@ let a_variants_log_fields_are_logged_by_the_constructors_that_have_them () =
   check "one" [ ("id", "7") ] (Down { peer = 7 });
   check "its own" [ ("at", "3") ] (Seen { peer = 7; at = 3 });
   List.iter (check "none" []) [ Quiet { peer = 7 }; Tick; Raw 7 ];
-  check "nested" [ ("peer", "1") ] (Link (Joined { peer = 1 }))
+  check "nested" [ ("peer", "1") ] (Link (Joined { peer = 1 }));
+  Alcotest.(check (list (pair string string)))
+    "a record's none" []
+    (fields unlogged_message { hidden = 1 })
 
 (* ------------------------------------------------------------------------ *)
 (* Kinds in Rust's snake case, and printers in its Debug form. *)
