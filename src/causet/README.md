@@ -6,6 +6,7 @@ API; `kernel.ml` assembles its implementation from private modules:
 | Module | Responsibility |
 | --- | --- |
 | `kernel_types` | Shared representations and mutually recursive types. |
+| `kernel_facts` | Typed keys for what a slot tells its child's reducer. |
 | `kernel_readiness`, `kernel_bus` | Event routing, backpressure, held delivery and notifications. |
 | `wakeup` | Native socket wakeups for blocking readiness and the threaded Timer, including Windows. |
 | `kernel_observe` | Observer boundaries, bug reports and fault locations. |

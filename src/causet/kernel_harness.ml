@@ -22,13 +22,17 @@ module Harness = struct
     mutable last : timestamp;
     mutable next_id : int;
     mutable now : timestamp;
+    mutable facts : Facts.told option;  (** What the next reducer is told. *)
     mutable bug_reports : Bug_report.t list;
   }
 
   let create ?(session = 0) () =
-    { session; last = 0; next_id = 1; now = 0; bug_reports = [] }
+    { session; last = 0; next_id = 1; now = 0; facts = None; bug_reports = [] }
 
   let at h now = h.now <- now
+
+  (* Supplies the facts of the next reducer to run. *)
+  let facts h key v = h.facts <- Some (Facts.told key v)
   let next_time h = max h.last h.now
 
   let keep_bugs h =
@@ -50,6 +54,8 @@ module Harness = struct
     let meta = { Meta.id = h.next_id; depth = 1; time; origin = None } in
     h.next_id <- h.next_id + 1;
     h.last <- time;
+    let facts = h.facts in
+    h.facts <- None;
     let collected =
       {
         c_session = h.session;
@@ -63,6 +69,7 @@ module Harness = struct
         cstate = state;
         cphase = Mutating;
         cmeta = meta;
+        cfacts = facts;
         ccomp = comp;
         backend = In_harness collected;
         cmount = 0;

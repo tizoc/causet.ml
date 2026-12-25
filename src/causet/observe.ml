@@ -17,6 +17,10 @@ type boundary =
 (* What was running when a fault happened, or a bug was reported. *)
 type phase =
   | Admission  (** An enabling check or a guard. *)
+  | Facts
+      (** A slot computing its child's facts ([Facts.bind]), as the child's execution
+          begins. For an inline call it is part of the parent's reducer, as its guards
+          are: a fault there is the reducer's, and only a bug report names this phase. *)
   | Reducer  (** A reducer, or a child it called inline, or a lowerer. *)
   | Handler  (** An Effect handler. *)
   | Adapter  (** An Event adapter. *)
@@ -87,6 +91,18 @@ module Inline_call = struct
   }
 end
 
+(* The facts a slot computed for its child's reducer, which runs next. *)
+module Facts_info = struct
+  type t = {
+    path : string;  (** The child's mount. *)
+    instance : instance_id;
+    at : execution_id;
+        (** The execution they are for: the child's own, or its parent's when it is called
+            inline. *)
+    pp : Format.formatter -> unit;  (** Prints them, with their key's printer. *)
+  }
+end
+
 (* What observers learn about a fault. *)
 module Fault_info = struct
   type t = {
@@ -137,6 +153,9 @@ type t = {
   event_settled : Execution.t -> unit;
   action_refused : Refusal.t -> Message.payload -> unit;
   inline_action : Inline_call.t -> Message.payload -> unit;
+  facts : Facts_info.t -> unit;
+      (** A component that reads facts was given these: after its [action_start] or
+          [inline_action], before its reducer. A raise here is that boundary's. *)
   fault : Fault_info.t -> unit;
   bus : Bus_depths.t -> unit;
   bug : Bug_report.t -> unit;
@@ -154,6 +173,7 @@ let none =
     event_settled = ignore;
     action_refused = (fun _ _ -> ());
     inline_action = (fun _ _ -> ());
+    facts = ignore;
     fault = ignore;
     bus = ignore;
     bug = ignore;

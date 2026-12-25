@@ -220,6 +220,7 @@ let generated lossy rng =
   in
   let at = Path.root Node.component in
   let mount = Harness.mount light at in
+  let wallet_mount = Harness.mount light (Path.child at Node.wallet_send_slot) in
   let ledger_mount = Harness.mount light (Path.child at Node.ledger_slot) in
   let peers_mount = Harness.mount light (Path.child at Node.peers_slot) in
   Sim.light_at sim (Harness.sink light) peers_mount;
@@ -257,6 +258,7 @@ let generated lossy rng =
   let world = Sim.world sim in
   let step () = Scenario.step scenario drivens world in
   let dispatch action = ignore (Harness.dispatch light mount action) in
+  let dispatch_wallet action = ignore (Harness.dispatch light wallet_mount action) in
   let open_rpcs () = List.map fst (Rpc_map.bindings (Harness.state light).rpc) in
   let swarm = Swarm.create rng steps in
   while Rng.more rng do
@@ -339,7 +341,7 @@ let generated lossy rng =
         | [] -> ()
         | open_ ->
             let rpc_id = List.nth open_ (Rng.below rng (List.length open_)) in
-            dispatch (Start { rpc_id }))
+            dispatch_wallet (Start { rpc_id }))
     (* An open send cancelled and started again: a replacement attempt,
        whose hydration may meet what the cancelled one left in flight. No
        send waits for those writes any more. Usually the run first goes on
@@ -378,7 +380,7 @@ let generated lossy rng =
             | Some query -> sim.abandoned <- Sim.Request_set.add query sim.abandoned
             | None -> ());
             dispatch (Cancel { rpc_id });
-            dispatch (Start { rpc_id }))
+            dispatch_wallet (Start { rpc_id }))
     | Restart_light ->
         (* The light node restarts: it keeps the chain, the mempool and the
            wallet cache; the RPCs, the work in progress, the connections and
@@ -475,6 +477,8 @@ let generated lossy rng =
       (Debug.to_string (Debug.list L.pp_hydration)
          (List.map snd (Rpc_map.bindings state.ledger.hydrations)));
   if not (Request_map.is_empty state.peers.outstanding) then fail "requests left out";
+  if not (Pending.is_empty state.deadlines) then fail "hydration deadlines left";
+  if State.awaited state.wallet_send <> [] then fail "deadlines left";
   (* No two queued transactions spend the same input. *)
   ignore
     (Rpc_map.fold

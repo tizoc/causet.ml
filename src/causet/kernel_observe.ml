@@ -4,6 +4,14 @@ open Kernel_types
 (* ------------------------------------------------------------------------ *)
 (* Observers, bugs and faults *)
 
+let facts_info def at told =
+  {
+    Facts_info.path = def.path;
+    instance = def.instance;
+    at;
+    pp = (fun f -> Facts.pp_told f told);
+  }
+
 let component_name c = c.name
 let child name comp = { slot_name = name; slot_comp = comp }
 let child_name slot = slot.slot_name
@@ -25,6 +33,7 @@ let listeners_of all =
     on_event_settled = having (fun o -> o.event_settled != n.event_settled);
     on_action_refused = having (fun o -> o.action_refused != n.action_refused);
     on_inline_action = having (fun o -> o.inline_action != n.inline_action);
+    on_facts = having (fun o -> o.facts != n.facts);
     on_fault = having (fun o -> o.fault != n.fault);
     on_bus = having (fun o -> o.bus != n.bus);
     on_bug = having (fun o -> o.bug != n.bug);
@@ -93,12 +102,12 @@ let observe2 core os at mount boundary call x y =
   if Bug.pending () then
     flush_bugs core (observer_phase boundary) (if at < 0 then None else Some at) mount
 
-(* Calls the observers [os] at an inline call or an inline refusal, inside
+(* Calls the observers [os] at an inline call, its facts or an inline refusal, inside
    the parent's reducer, which runs within execution [at]: no special phase
    is set, since a reducer may catch what they raise; an exception carries
    its place instead, and reports their tag. [make] builds the record inside,
    since reading the Action's kind is part of telling them. *)
-let tell os at boundary mount make call (payload : P.payload) =
+let tell os at boundary mount make call payload =
   match
     let record = make () in
     for i = 0 to Array.length os - 1 do

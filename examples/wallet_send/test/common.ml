@@ -31,8 +31,8 @@ type verify_ask = {
 
 type record = {
   mutable asked : asked list;
-  mutable collects : (collect_request, Node.collected) pending list;
-  mutable proves : (prove_request, Node.proved) pending list;
+  mutable collects : (collect_request, Send.collected) pending list;
+  mutable proves : (prove_request, Send.proved) pending list;
   mutable sends :
     (P.peer_id * Request_id.t * Ledger.probe_request, P.wire_answer) pending list;
       (** Probes sent to peers: [(peer, request ID, request)]. *)
@@ -96,7 +96,7 @@ let scans record =
     Observe.none with
     action_start =
       (fun _ payload ->
-        match Message.get Node.action_message payload with
+        match Message.get Send.action_message payload with
         | Some (Scan_mempool { request }) ->
             record.scans <- record.scans @ [ request.rpc_id ]
         | _ -> ());
@@ -107,6 +107,7 @@ type wallet_node = (Node.state, Node.services) Harness.t
 type fixture = {
   node : wallet_node;
   mount : (Node.state, Node.services, Node.action, Node.effect_, never) mount;
+  wallet : (State.t, Send.services, Send.action, Send.effect_, Send.output) mount;
   ledger : (L.state, L.services, L.action, L.effect_, L.output) mount;
   peers : (P.state, P.services, P.action, P.effect_, P.output) mount;
   record : record;
@@ -149,6 +150,7 @@ let fixture (state : Node.state) =
   {
     node;
     mount = Harness.mount node at;
+    wallet = Harness.mount node (Path.child at Node.wallet_send_slot);
     ledger = Harness.mount node (Path.child at Node.ledger_slot);
     peers = Harness.mount node (Path.child at Node.peers_slot);
     record;
@@ -193,6 +195,7 @@ let ledger_of amounts =
   }
 
 let dispatch f action = Harness.dispatch f.node f.mount action
+let dispatch_wallet f action = Harness.dispatch f.node f.wallet action
 
 (* The chain moves to [ledger]'s root. *)
 let move_tip f ledger =
@@ -218,10 +221,10 @@ let last list = List.nth list (List.length list - 1)
 (* Starts the send and lets its collection find nothing stored, so it asks
    for hydration. *)
 let reach_hydration f =
-  ignore (dispatch f (Start { rpc_id }));
+  ignore (dispatch_wallet f (Start { rpc_id }));
   let request = (last f.record.collects).request in
   let result = page request [] 0 0 true in
-  ignore (dispatch f (Persisted_page { request; result }))
+  ignore (dispatch_wallet f (Persisted_page { request; result }))
 
 (* Delivers what the node holds, until nothing is. *)
 let deliver_all f =

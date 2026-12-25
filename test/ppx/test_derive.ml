@@ -157,6 +157,92 @@ let a_nested_variant_logs_as_its_inner_message () =
     [ ("code", "503") ]
     (fields peer_action_message failed)
 
+type frame = { seq_no : int; route : string } [@@deriving debug]
+
+let double n = n * 2
+
+type stream_action =
+  | Received of { frame : frame; items : int list; epoch : int; unused : bool }
+      [@fields
+        seq = (frame.seq_no : int),
+        route = display (frame.route : string),
+        count = (List.length items : int),
+        first = debug (List.nth_opt items 0 : int option),
+        doubled = (double epoch : int),
+        epoch,
+        behind = (epoch + 1 < frame.seq_no : bool),
+        version = 2,
+        source = display "wire"]
+[@@deriving message ~name:"stream.action"]
+
+type closed = { peers : int list; why : int }
+[@@deriving
+  message ~name:"stream.closed" ~fields:(peers = (List.length peers : int), why)]
+
+(* Evaluated only when an observer reads the fields. *)
+let evaluated = ref 0
+
+type counted = { n : int }
+[@@deriving
+  message ~name:"counted"
+    ~fields:
+      (n
+      = (incr evaluated;
+         n
+          : int))]
+
+let log_fields_may_be_expressions_over_the_messages_fields () =
+  let check = Alcotest.(check (list (pair string string))) in
+  check "constructor"
+    [
+      ("seq", "9");
+      ("route", "a/b");
+      ("count", "2");
+      ("first", "Some(4)");
+      ("doubled", "6");
+      ("epoch", "3");
+      ("behind", "true");
+      ("version", "2");
+      ("source", "wire");
+    ]
+    (fields stream_action_message
+       (Received
+          {
+            frame = { seq_no = 9; route = "a/b" };
+            items = [ 4; 5 ];
+            epoch = 3;
+            unused = false;
+          }));
+  check "record"
+    [ ("peers", "2"); ("why", "7") ]
+    (fields closed_message { peers = [ 1; 2 ]; why = 7 });
+  let payload = Message.payload counted_message { n = 4 } in
+  Alcotest.(check int) "not yet" 0 !evaluated;
+  check "read" [ ("n", "4") ] (Message.log_fields payload);
+  Alcotest.(check int) "once" 1 !evaluated
+
+type link_action =
+  | Up of { peer : int; addr : string; at : int }
+  | Down of { peer : int } [@level Warn]
+  | Seen of { peer : int; at : int } [@fields at]
+  | Quiet of { peer : int } [@fields ()]
+  | Tick
+  | Raw of int
+  | Link of peer_action [@nested]
+[@@deriving message ~name:"link.action" ~fields:(display addr, id = peer)]
+
+let a_variants_log_fields_are_logged_by_the_constructors_that_have_them () =
+  let check what expected action =
+    Alcotest.(check (list (pair string string)))
+      what expected
+      (fields link_action_message action)
+  in
+  check "both" [ ("addr", "a:1"); ("id", "7") ] (Up { peer = 7; addr = "a:1"; at = 3 });
+  check "one" [ ("id", "7") ] (Down { peer = 7 });
+  check "its own" [ ("at", "3") ] (Seen { peer = 7; at = 3 });
+  List.iter (check "none" []) [ Quiet { peer = 7 }; Tick; Raw 7 ];
+  check "nested" [ ("peer", "1") ] (Link (Joined { peer = 1 }))
+
 (* ------------------------------------------------------------------------ *)
 (* Kinds in Rust's snake case, and printers in its Debug form. *)
 
@@ -351,6 +437,10 @@ let () =
           t "log levels come from the variant then the type then debug"
             log_levels_come_from_the_variant_then_the_type_then_debug;
           t "log fields are the selected ones" log_fields_are_the_selected_ones;
+          t "log fields may be expressions over the message's fields"
+            log_fields_may_be_expressions_over_the_messages_fields;
+          t "a variant's log fields are logged by the constructors that have them"
+            a_variants_log_fields_are_logged_by_the_constructors_that_have_them;
           t "a nested variant logs as its inner message"
             a_nested_variant_logs_as_its_inner_message;
           t "constructors take Rust's snake case" constructors_take_rusts_snake_case;

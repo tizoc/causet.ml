@@ -11,8 +11,8 @@ open Domain
 open State
 open Common
 
-let start f rpc_id = dispatch f (Start { rpc_id })
-let persisted f (request, result) = dispatch f (Persisted_page { request; result })
+let start f rpc_id = dispatch_wallet f (Start { rpc_id })
+let persisted f (request, result) = dispatch_wallet f (Persisted_page { request; result })
 
 let last_prove f =
   match List.rev f.record.asked with
@@ -225,8 +225,8 @@ let late_prepared_result_clears_correlation_without_dispatching_children () =
   ignore (dispatch f (Rpc_gone { rpc_id }));
   let asked = List.length f.record.asked and mempool = (st f).mempool in
   let tx = { hash = 1; inputs = []; outputs = [] } in
-  let proved = Node.Proved { request_id = request.request_id; rpc_id; result = Ok tx } in
-  check_outcome "proved" Executed (dispatch f proved);
+  let proved = Send.Proved { request_id = request.request_id; rpc_id; result = Ok tx } in
+  check_outcome "proved" Executed (dispatch_wallet f proved);
   Alcotest.(check bool) "no work" false (has_work (st f).wallet_send rpc_id);
   Alcotest.(check bool) "mempool unchanged" true ((st f).mempool = mempool);
   Alcotest.(check bool) "no RPC" true (Rpc_map.is_empty (st f).rpc);
@@ -264,14 +264,14 @@ let start_stage_rejection_forgets_wallet_spend_hydration () =
     "proving" true
     (is_proving (st f).wallet_send rpc_id request.request_id);
   let rejected =
-    Node.Proved
+    Send.Proved
       {
         request_id = request.request_id;
         rpc_id;
         result = Error "prover queue unavailable";
       }
   in
-  check_outcome "rejected" Executed (dispatch f rejected);
+  check_outcome "rejected" Executed (dispatch_wallet f rejected);
   Alcotest.(check bool) "forgotten" true (Partial_ledger.forgotten (st f).ledger rpc_id);
   Alcotest.(check bool) "no work" false (has_work (st f).wallet_send rpc_id);
   Alcotest.(check bool) "answered" false (Rpc_map.mem rpc_id (st f).rpc);

@@ -129,6 +129,28 @@ let no_execution =
     answers = None;
   }
 
+(* The facts the slot of [target] computes for the Action starting, at its
+   execution's time, placed at the parent; the observers are told. *)
+let facts_for core target payload (meta : Meta.t) =
+  let def = core.proto.mounts.(target) in
+  match (def.facts, def.parent) with
+  | Some binding, Some parent ->
+      push_open core (Some meta.id, Facts, parent);
+      let told =
+        match state_get core.proto core.state parent with
+        | Some ps -> binding.compute ps payload meta.time
+        | None -> invalid_arg "causet: an admitted Action's parent is absent"
+      in
+      pop_open core;
+      flush_bugs core Facts (Some meta.id) parent;
+      let os = core.listen.on_facts in
+      if Array.length os > 0 then
+        observe core os meta.id target Start
+          (fun (o : Observe.t) i -> o.facts i)
+          (facts_info def meta.id told);
+      Some told
+  | _ -> None
+
 let rec run_action core target st payload origin time =
   let proto = core.proto in
   let def = proto.mounts.(target) in
@@ -141,9 +163,10 @@ let rec run_action core target st payload origin time =
     observe2 core os meta.id target Start
       (fun (o : Observe.t) e p -> o.action_start e p)
       !observed payload);
+  let facts = facts_for core target payload meta in
   let exec = new_exec core.session meta.id in
   push_open core (Some meta.id, Reducer, target);
-  def.run core target exec st payload meta;
+  def.run core target exec st payload facts meta;
   pop_open core;
   flush_bugs core Reducer (Some meta.id) target;
   let os = core.listen.on_action_finish in
@@ -237,7 +260,7 @@ let run_event core env =
       !observed env.e_payload);
   let exec = new_exec core.session meta.id in
   push_open core (Some meta.id, Adapter, target);
-  binding.adapt exec target def.instance env.e_payload;
+  binding.adapt proto exec target def.instance env.e_payload;
   pop_open core;
   flush_bugs core Adapter (Some meta.id) target;
   let os = core.listen.on_event_finish in

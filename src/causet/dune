@@ -3,6 +3,7 @@
  (public_name causet)
  (private_modules
   wakeup
+  kernel_facts
   kernel_types
   kernel_readiness
   kernel_observe

@@ -19,6 +19,13 @@ until the first release.
   virtual time and simulation across multiple nodes.
 - Structured observers, execution statistics, reporting pipelines and projections
   of ordered logs.
+- Facts: a component made with `~reads` is told, for each Action, what its
+  parent's slot computes from the parent's State (`Facts.bind`), and reads it
+  with `Ctx.facts`. Observers are told too.
+- `Port.to_child`: a lowerer or an Event adapter sends an Action straight to a
+  child.
+- Expressions as log field values in the PPX derivers, and `~fields` on a
+  variant, for every constructor that has them.
 - Runnable shop, wallet, P2P and projection examples, with tested guide snippets
   and traces shared across the three ports.
 

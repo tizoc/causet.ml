@@ -12,8 +12,10 @@
    Type options: [~name] (required: the type's name), [~prefix] (the kinds'
    prefix; default [name] without its last [.] segment), [~kind] (a record's
    kind; default [name]), [~level] (the level logging records a value at:
-   [Trace] to [Error]; default [Debug]), [~fields] (a record's logged
-   fields, as [[@fields]] below), and at most one of:
+   [Trace] to [Error]; default [Debug]), [~fields] (the logged fields, as
+   [[@fields]] below: a record's, or those that each constructor of a
+   variant that has them logs, unless it lists its own), and at most one
+   of:
 
    - [~pp:printer], a printer written by hand, of type
      [Format.formatter -> <type> -> unit]. None is derived: the deriver
@@ -37,9 +39,15 @@
    constructor of one argument holding a message, whose kind, level and
    fields it takes), [[@level Warn]] and [[@fields a, n = b, display c]] (the
    fields of its inline record logging records, by their printer unless
-   [display]). A [[@nested]] constructor takes no [[@kind]], [[@level]] or
+   [display]; [[@fields ()]] for none). A [[@nested]] constructor takes no [[@kind]], [[@level]] or
    [[@fields]]: they are its inner message's. An attribute [[@causet.x]] the
    deriver does not know is an error.
+
+   A logged field's value may be an expression over the message's fields,
+   each in scope by its name: [[@fields seq = (frame.seq_no : int), count =
+   (List.length items : int), tip = display (Block.hash block : Hash.t)]].
+   It needs a name, and its type, which picks its printer (a constant needs
+   none); it is evaluated only when an observer reads the fields.
 
    A constructor's kind is the prefix and its name in snake case, as Rust's:
    [Checked_out] and [CheckedOut] both give [checked_out]. The printer is
@@ -159,43 +167,74 @@ let level_expr ~loc l =
     Location.raise_errorf ~loc "expected Trace, Debug, Info, Warn or Error";
   B.pexp_construct ~loc { txt = Ldot (Ldot (Lident "Causet", "Message"), l); loc } None
 
-(* A logged field: its logged name, the record field (and where it is
-   named), by [display] or not. *)
-type field = { logged : string; field : string; at : location; display : bool }
+(* What a logged field records: one of the message's fields, or an
+   expression over them, whose type picks its printer. *)
+type logged_value = Field of string | Expr of expression * core_type
+
+(* A logged field: its logged name, its value (and where it is written), by
+   [display] or not. *)
+type field = { logged : string; value : logged_value; at : location; display : bool }
+
+(* A constant's type, which it needs no annotation for. *)
+let constant_type ~loc = function
+  | Pconst_integer (_, None) -> Some [%type: int]
+  | Pconst_integer (_, Some 'l') -> Some [%type: int32]
+  | Pconst_integer (_, Some 'L') -> Some [%type: int64]
+  | Pconst_char _ -> Some [%type: char]
+  | Pconst_string _ -> Some [%type: string]
+  | Pconst_float _ -> Some [%type: float]
+  | _ -> None
+
+(* [x], [(e : ty)] or a constant. *)
+let logged_value e =
+  match e.pexp_desc with
+  | Pexp_ident { txt = Lident f; _ } -> Some (Field f)
+  | Pexp_constraint (inner, ty) -> Some (Expr (inner, ty))
+  | Pexp_constant c ->
+      Option.map (fun ty -> Expr (e, ty)) (constant_type ~loc:e.pexp_loc c)
+  | Pexp_construct ({ txt = Lident ("true" | "false"); _ }, None) ->
+      let loc = e.pexp_loc in
+      Some (Expr (e, [%type: bool]))
+  | _ -> None
+
+(* The same, or [display] or [debug] of it. *)
+let shown_value e =
+  match e.pexp_desc with
+  | Pexp_apply
+      ( { pexp_desc = Pexp_ident { txt = Lident (("display" | "debug") as how); _ }; _ },
+        [ (Nolabel, inner) ] ) ->
+      Option.map (fun v -> (v, inner.pexp_loc, how = "display")) (logged_value inner)
+  | _ -> Option.map (fun v -> (v, e.pexp_loc, false)) (logged_value e)
 
 let parse_fields e =
   let one e =
     match e.pexp_desc with
-    | Pexp_ident { txt = Lident f; loc } ->
-        { logged = f; field = f; at = loc; display = false }
-    | Pexp_apply
-        ( { pexp_desc = Pexp_ident { txt = Lident (("display" | "debug") as how); _ }; _ },
-          [ (Nolabel, { pexp_desc = Pexp_ident { txt = Lident f; loc }; _ }) ] ) ->
-        { logged = f; field = f; at = loc; display = how = "display" }
     | Pexp_apply
         ( { pexp_desc = Pexp_ident { txt = Lident "="; _ }; _ },
           [
             (Nolabel, { pexp_desc = Pexp_ident { txt = Lident name; _ }; _ });
             (Nolabel, value);
           ] ) -> (
-        match value.pexp_desc with
-        | Pexp_ident { txt = Lident f; loc } ->
-            { logged = name; field = f; at = loc; display = false }
-        | Pexp_apply
-            ( {
-                pexp_desc = Pexp_ident { txt = Lident (("display" | "debug") as how); _ };
-                _;
-              },
-              [ (Nolabel, { pexp_desc = Pexp_ident { txt = Lident f; loc }; _ }) ] ) ->
-            { logged = name; field = f; at = loc; display = how = "display" }
-        | _ ->
+        match shown_value value with
+        | Some (value, at, display) -> { logged = name; value; at; display }
+        | None ->
             Location.raise_errorf ~loc:value.pexp_loc
-              "expected a field, debug field or display field")
-    | _ ->
-        Location.raise_errorf ~loc:e.pexp_loc
-          "expected a field, name = field, or display field"
+              "expected a field, or an expression with its type, as in (List.length \
+               items : int), or debug or display of one")
+    | _ -> (
+        match shown_value e with
+        | Some ((Field f as value), at, display) -> { logged = f; value; at; display }
+        | Some (Expr _, _, _) ->
+            Location.raise_errorf ~loc:e.pexp_loc
+              "a logged expression needs a name: name = (expression : type)"
+        | None ->
+            Location.raise_errorf ~loc:e.pexp_loc
+              "expected a field, name = field, or display field")
   in
-  match e.pexp_desc with Pexp_tuple es -> List.map one es | _ -> [ one e ]
+  match e.pexp_desc with
+  | Pexp_construct ({ txt = Lident "()"; _ }, None) -> []
+  | Pexp_tuple es -> List.map one es
+  | _ -> [ one e ]
 
 (* ---------------------------------------------------------------------- *)
 (* Printers *)
@@ -382,27 +421,60 @@ let printer_binding ~loc (td : type_declaration) =
 (* ---------------------------------------------------------------------- *)
 (* Messages *)
 
-(* A record's logged fields [e]: the pattern binding them and the list
+let find_label labels name =
+  List.find_opt (fun (ld : label_declaration) -> ld.pld_name.txt = name) labels
+
+(* Whether [labels] has the field that an enum's logged field names. *)
+let has_field labels f =
+  match f.value with Field name -> find_label labels name <> None | Expr _ -> false
+
+(* A record's logged [fields]: the pattern binding what they need (the
+   fields named, or every one when an expression may use any) and the list
    logging records. *)
-let logged_fields ~loc labels e =
-  let fields = parse_fields e in
-  let typed f =
-    match
-      List.find_opt (fun (ld : label_declaration) -> ld.pld_name.txt = f.field) labels
-    with
-    | Some ld -> ld.pld_type
-    | None -> Location.raise_errorf ~loc:f.at "no field %s" f.field
+let logged_fields ~loc labels fields =
+  let names = label_names labels in
+  (* [e] with every field in scope by its own name, used or not. *)
+  let in_scope e ty =
+    let loc = e.pexp_loc in
+    let e = B.pexp_constraint ~loc e ty in
+    let bindings =
+      List.map
+        (fun n -> B.value_binding ~loc ~pat:(pvar ~loc n) ~expr:(evar ~loc (field_var n)))
+        names
+    in
+    let quiet =
+      B.attribute ~loc
+        ~name:{ txt = "ocaml.warning"; loc }
+        ~payload:(PStr [ B.pstr_eval ~loc (B.estring ~loc "-26-27") [] ])
+    in
+    { (B.pexp_let ~loc Nonrecursive bindings e) with pexp_attributes = [ quiet ] }
   in
   let render f =
-    let t = typed f in
-    let v = evar ~loc (field_var f.field) in
+    let t, v =
+      match f.value with
+      | Field name -> (
+          match find_label labels name with
+          | Some ld -> (ld.pld_type, evar ~loc (field_var name))
+          | None -> Location.raise_errorf ~loc:f.at "no field %s" name)
+      | Expr (e, ty) -> (ty, in_scope e ty)
+    in
     if f.display then display ~loc t v
     else [%expr Causet.Debug.to_string [%e printer ~loc t] [%e v]]
   in
-  let bound = List.sort_uniq compare (List.map (fun f -> f.field) fields) in
-  ( record_pattern ~closed:Open ~loc bound,
-    B.elist ~loc
-      (List.map (fun f -> [%expr [%e B.estring ~loc f.logged], [%e render f]]) fields) )
+  let bound =
+    if
+      List.exists (fun f -> match f.value with Expr _ -> true | Field _ -> false) fields
+    then names
+    else
+      List.sort_uniq compare
+        (List.filter_map
+           (fun f -> match f.value with Field n -> Some n | Expr _ -> None)
+           fields)
+  in
+  let rendered =
+    List.map (fun f -> [%expr [%e B.estring ~loc f.logged], [%e render f]]) fields
+  in
+  (record_pattern ~closed:Open ~loc bound, B.elist ~loc rendered)
 
 (* A [[@nested]] constructor's kind, level and fields are its inner
    message's: Rust refuses [kind] and [log] on one, and so does the
@@ -439,11 +511,21 @@ let message_binding ~loc ~name ~prefix ~kind ~level ~fields ~no_pp (td : type_de
         let k = Option.get kind in
         Location.raise_errorf ~loc:k.loc
           "~kind names a record's kind: give a constructor [@kind]"
-    | Ptype_variant _ when fields <> None ->
-        let e = Option.get fields in
-        Location.raise_errorf ~loc:e.pexp_loc
-          "~fields names a record's fields: give a constructor [@fields]"
     | Ptype_variant cds ->
+        let shared = Option.fold ~none:[] ~some:parse_fields fields in
+        let labels_of (cd : constructor_declaration) =
+          match cd.pcd_args with
+          | Pcstr_record labels when Attribute.get nested_attr cd = None -> labels
+          | _ -> []
+        in
+        List.iter
+          (fun f ->
+            if not (List.exists (fun cd -> has_field (labels_of cd) f) cds) then
+              Location.raise_errorf ~loc:f.at
+                "no constructor has the logged field %s; expressions go on the \
+                 constructors"
+                f.logged)
+          shared;
         let any_level = ref (type_level <> None) and any_fields = ref false in
         let cases =
           List.map
@@ -489,21 +571,26 @@ let message_binding ~loc ~name ~prefix ~kind ~level ~fields ~no_pp (td : type_de
                   | None -> default_level
                 in
                 let fields_case =
-                  match Attribute.get fields_attr cd with
-                  | None ->
+                  let logged =
+                    match Attribute.get fields_attr cd with
+                    | Some e -> parse_fields e
+                    | None -> List.filter (has_field (labels_of cd)) shared
+                  in
+                  match logged with
+                  | [] ->
                       B.case
                         ~lhs:(constructor_pattern ~loc cd wild)
                         ~guard:None ~rhs:[%expr []]
-                  | Some e -> (
+                  | first :: _ -> (
                       any_fields := true;
                       match cd.pcd_args with
                       | Pcstr_record labels ->
-                          let pat, rhs = logged_fields ~loc labels e in
+                          let pat, rhs = logged_fields ~loc labels logged in
                           B.case
                             ~lhs:(constructor_pattern ~loc cd (Some pat))
                             ~guard:None ~rhs
                       | _ ->
-                          Location.raise_errorf ~loc:e.pexp_loc
+                          Location.raise_errorf ~loc:first.at
                             "logged fields name an inline record's fields")
                 in
                 ( B.case
@@ -527,7 +614,7 @@ let message_binding ~loc ~name ~prefix ~kind ~level ~fields ~no_pp (td : type_de
           match (fields, td.ptype_kind) with
           | None, _ -> None
           | Some e, Ptype_record labels ->
-              let pat, rhs = logged_fields ~loc labels e in
+              let pat, rhs = logged_fields ~loc labels (parse_fields e) in
               Some (match_value ~loc ty_expr [ B.case ~lhs:pat ~guard:None ~rhs ])
           | Some e, _ ->
               Location.raise_errorf ~loc:e.pexp_loc "logged fields name a record's fields"

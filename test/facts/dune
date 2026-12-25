@@ -1,0 +1,9 @@
+; Facts and actions sent from a port to a child: the Rust port's
+; tests/facts.rs, tests/port_to_child.rs and tests/store_services.rs.
+
+(tests
+ (package causet)
+ (names test_facts test_port_to_child test_store_services)
+ (libraries causet alcotest threads.posix)
+ (preprocess
+  (pps causet.ppx)))

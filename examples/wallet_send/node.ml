@@ -1,10 +1,11 @@
 (* The light node around wallet send: the root component, which holds the
    rest of the node (the RPC requests, the chain's UTXO root, the mempool),
-   reads it to give its children their context ([plan_start],
-   [collection_guard], a hydration's peers and mempool spends), owns the
-   node's own I/O, and lowers its children's Outputs into its own Actions.
-   Its children are wallet send, partial-ledger sync (which hydrates a send
-   that lacks data) and the network layer, [Peers]. *)
+   reads it to tell its children what they need of it ([send_facts], a
+   hydration's peers and mempool spends), answers RPCs, and lowers its
+   children's Outputs: into its own Actions where it has something to decide
+   or record, straight to a sibling where it does not. Its children are
+   wallet send, partial-ledger sync (which hydrates a send that lacks data)
+   and the network layer, [Peers]. *)
 
 open Causet
 open Domain
@@ -19,15 +20,8 @@ type rpc_status = Pending | Syncing  (** Waiting for wallet-spend hydration. *)
 
 type rpc_request = { req : send_request; status : rpc_status } [@@deriving debug]
 
-(* Which answer, by the request it answers. *)
-type answer =
-  | Page of Request_id.t  (** The next persisted page of a collection attempt. *)
-  | Proof of Request_id.t  (** The proof of an attempt. *)
-  | Hydration of Request_id.t  (** A hydration, by its query. *)
-[@@deriving debug]
-
-(* An answer a send waits for. *)
-type awaited = { rpc_id : rpc_id; answer : answer } [@@deriving debug]
+(* A hydration a send waits for, by its query. *)
+type awaited_hydration = { rpc_id : rpc_id; query : Request_id.t } [@@deriving debug]
 
 type state = {
   rpc : rpc_request Rpc_map.t;
@@ -37,16 +31,12 @@ type state = {
   wallet_send : State.t;
   ledger : L.state;  (** Partial-ledger sync: probes, the wallet cache, hydrations. *)
   peers : P.state;
-  deadlines : awaited Pending.t;
-      (** A deadline for every answer the node waits for, by the deadline's own ID: armed
-          with each request it sends out, cleared by that answer. A send can wait for two
-          at once (a hydration query still out while a restarted collection reads pages),
-          so each has its own. *)
+  deadlines : awaited_hydration Pending.t;
+      (** A deadline for every hydration a send waits for, by the deadline's own ID: armed
+          as it begins, cleared as it ends. Wallet send keeps its own for pages and
+          proofs, and can be waiting for one of those too (a hydration query still out
+          while a restarted collection reads pages). *)
 }
-
-(* How long a send waits for any one answer (a page, a proof, a hydration)
-   before it gives up. *)
-let answer_timeout = 30_000_000_000
 
 let create tip root =
   {
@@ -68,14 +58,23 @@ let hydrating state rpc_id =
 (* Whether the RPC is still waiting for its answer. *)
 let rpc_pending state rpc_id = Rpc_map.mem rpc_id state.rpc
 
-(* The children's invariants; that no send works while its hydration probes
-   or stores; and that every probe out is a request the network has
-   outstanding. *)
+(* The children's invariants; that every hydration deadline is for one a send
+   still waits for; that no send works while its hydration probes or stores;
+   and that every probe out is a request the network has outstanding. *)
 let invariants state =
   let ( let* ) = Result.bind in
   let* () = State.invariants state.wallet_send in
   let* () = L.invariants state.ledger in
   let* () = P.invariants state.peers in
+  let* () =
+    let ended { rpc_id; query } = L.hydration_query state.ledger rpc_id <> Some query in
+    match List.find_opt ended (Pending.values state.deadlines) with
+    | Some awaited ->
+        Error
+          (Format.asprintf "a deadline outlived its hydration: %a" pp_awaited_hydration
+             awaited)
+    | None -> Ok ()
+  in
   let* () =
     match List.find_opt (hydrating state) (working state.wallet_send) with
     | Some rpc_id ->
@@ -103,29 +102,16 @@ let invariants state =
     (L.Job_map.bindings state.ledger.jobs)
 
 (* ------------------------------------------------------------------------ *)
-(* The node's Services: the UTXO database, the prover, the RPC transport,
-   and partial-ledger sync's network, verifier and stores. Each answers
-   through the Event it is given a Reply for. *)
-
-type collected = {
-  request : collect_request;
-  result : (owned_utxos_chunk, string) result;
-}
-[@@deriving message ~name:"node.collected"]
-
-type proved = {
-  request_id : Request_id.t;
-  rpc_id : rpc_id;
-  result : (submitted_tx, string) result;
-}
-[@@deriving message ~name:"node.proved"]
+(* The node's Services: the RPC transport, and its children's: wallet send's
+   UTXO database and prover, partial-ledger sync's network, verifier and
+   stores. Each answers through the Event it is given a Reply for. *)
 
 (* The Services of every component of the node. Its children each see the
    part that is theirs. *)
 type services = {
-  collect : collect_request -> collected reply -> unit;
+  collect : collect_request -> W.collected reply -> unit;
       (** The UTXO database: reads the proved UTXOs partial-ledger sync stored. *)
-  prove : prove_request -> proved reply -> unit;
+  prove : prove_request -> W.proved reply -> unit;
   respond : rpc_id -> send_response -> unit;
   send : P.peer_id -> Request_id.t -> Ledger.probe_request -> P.wire_answer reply -> unit;
   verify :
@@ -144,6 +130,9 @@ type services = {
       (** The answer deadlines, the network's timeouts, hydration's retries. *)
 }
 
+let send_services (s : services) : W.services =
+  { collect = s.collect; prove = s.prove; timer = s.timer }
+
 let peers_services (s : services) : P.services = { send = s.send; timer = s.timer }
 
 let ledger_services (s : services) : L.services =
@@ -160,27 +149,19 @@ let ledger_services (s : services) : L.services =
 type action =
   | Send of { rpc_id : rpc_id; req : send_request }
       (** A wallet-send RPC arrives, and wallet send starts on it. *)
-  | Start of { rpc_id : rpc_id }
   | Cancel of { rpc_id : rpc_id }
-  | Check_timeouts  (** The heartbeat: at most one mempool page continues, round robin. *)
+  | Check_timeouts  (** The heartbeat. *)
   | Expired of { deadline : Request_id.t }
-      (** A deadline fired: if its send still waits on that answer, the send gives up. *)
-  | Scan_mempool of { request : mempool_request }
-  | Persisted_page of {
-      request : collect_request;
-      result : (owned_utxos_chunk, string) result;
-    }
-  | Proved of {
-      request_id : Request_id.t;
-      rpc_id : rpc_id;
-      result : (submitted_tx, string) result;
-    }
-  | Collect of collect_request  (** Lowered from wallet send. *)
-  | Prove of prove_request
+      (** A hydration's deadline fired: if its send still waits on it, the send gives up.
+      *)
   | Hydration_query of { rpc_id : rpc_id; anchor_root : root; selection_error : string }
-  | Hydration_forget of { rpc_id : rpc_id }
-  | Ledger of L.output  (** Lowered from partial-ledger sync and the network. *)
-  | Peers of P.output
+      (** Lowered from wallet send, as [Submit] and [Respond] are. *)
+  | Hydration_began of { rpc_id : rpc_id; query : Request_id.t }
+      (** Lowered from partial-ledger sync: a hydration began, or ended. *)
+  | Hydration_ended of {
+      rpc_id : rpc_id;
+      error : string option;  (** Why it cannot be tried again, if it cannot. *)
+    }
   | Submit of submitted_tx
   | Respond of { rpc_id : rpc_id; response : send_response }
   | Mempool_tx of { inputs : commitment list; outputs : utxo list }
@@ -194,8 +175,6 @@ type action =
 [@@deriving message ~name:"node.action"]
 
 type effect_ =
-  | Collect of collect_request
-  | Prove of prove_request
   | Respond of { rpc_id : rpc_id; response : send_response }
   | Arm of { deadline : Request_id.t }
 [@@deriving message ~name:"node.effect"]
@@ -290,90 +269,19 @@ let hydration_query state rpc_id anchor_root selection_error : L.action =
       spent;
     }
 
-(* Arms a deadline for an answer [rpc_id] now waits for. *)
-let await_answer (ctx : ctx) rpc_id answer =
-  let deadline = Ctx.new_request ctx in
-  Ctx.update ctx (fun s ->
-      { s with deadlines = Pending.add deadline { rpc_id; answer } s.deadlines });
-  deadline
-
-(* Whether the send still waits for this answer: the attempt that asked is
-   still the send's current one. *)
-let still_awaited state { rpc_id; answer } =
-  match answer with
-  | Page attempt -> collection_pins state.wallet_send rpc_id attempt <> None
-  | Proof attempt -> is_proving state.wallet_send rpc_id attempt
-  | Hydration query -> L.hydration_query state.ledger rpc_id = Some query
-
-let drop_deadlines state keep =
-  {
-    state with
-    deadlines = Pending.retain (fun _ awaited -> keep awaited) state.deadlines;
-  }
-
-(* An awaited answer came: its deadline goes, and fires stale. *)
-let answered state answer = drop_deadlines state (fun a -> a.answer <> answer)
-
-(* A send's hydration ended: its deadline goes. *)
-let hydration_ended state rpc_id =
-  drop_deadlines state (fun a ->
-      a.rpc_id <> rpc_id || match a.answer with Hydration _ -> false | _ -> true)
-
-(* The enabling checks that read the RPC and wallet send. *)
-let is_enabled state (action : action) _ =
-  let ws = state.wallet_send in
+(* What wallet send's own State cannot say of a start. Not while the send's
+   probe is out or its results are being stored: a collection started then
+   would outlive the hydration, whose own retry would then be refused. *)
+let may_send state (action : W.action) _ =
   match action with
-  | Send { rpc_id; _ } -> not (Rpc_map.mem rpc_id state.rpc)
-  (* Not while the send's probe is out or its results are being stored: a
-     collection started then would outlive the hydration, whose own retry
-     would then be refused. *)
-  | Start { rpc_id } ->
-      rpc_pending state rpc_id && can_start ws rpc_id && not (hydrating state rpc_id)
-  | Cancel { rpc_id } -> has_work ws rpc_id
-  | Scan_mempool { request } -> is_collecting_mempool ws request
-  | Persisted_page { request; _ } -> is_collecting_persisted ws request
-  | Proved { request_id; rpc_id; _ } -> is_proving ws rpc_id request_id
+  | Start { rpc_id } -> rpc_pending state rpc_id && not (hydrating state rpc_id)
   | _ -> true
 
-let to_wallet_send (ctx : ctx) action =
-  ignore (Ctx.reduce_child ctx wallet_send_slot action)
-
-let to_ledger (ctx : ctx) action = ignore (Ctx.reduce_child ctx ledger_slot action)
-
-let reduce (ctx : ctx) (action : action) (meta : Meta.t) =
-  let state = Ctx.state ctx in
+(* What wallet send is told of the rest of the node. *)
+let send_facts state (action : W.action) now : W.facts =
   match action with
-  | Send { rpc_id; req } ->
-      Ctx.set_state ctx
-        { state with rpc = Rpc_map.add rpc_id { req; status = Pending } state.rpc };
-      Ctx.emit_action ctx (Start { rpc_id })
-  | Start { rpc_id } ->
-      let plan = plan_start state rpc_id meta.time in
-      to_wallet_send ctx (W.Start { rpc_id; plan })
-  | Cancel { rpc_id } ->
-      (* Nothing of the cancelled work is awaited any more. *)
-      Ctx.set_state ctx (drop_deadlines state (fun a -> a.rpc_id <> rpc_id));
-      to_wallet_send ctx (W.Cancel { rpc_id })
-  | Check_timeouts -> (
-      match next_mempool_scan_request state.wallet_send with
-      | Ok (Some request) -> Ctx.emit_action ctx (Scan_mempool { request })
-      | Ok None -> ()
-      | Error rpc_id ->
-          Bug.condition ~fields:(rpc_field rpc_id) __POS__
-            "wallet-send mempool scan readiness is inconsistent")
-  | Scan_mempool { request } ->
-      let guard = collection_guard state request.rpc_id request.request_id in
-      let chunk =
-        if guard = Guard_continue then
-          Some
-            (Mempool.owned_outputs_chunk state.mempool request.cursor
-               request.max_scan_positions request.max_matches)
-        else None
-      in
-      to_wallet_send ctx (W.Mempool_chunk { request; guard; chunk })
+  | Start { rpc_id } -> Start_facts (plan_start state rpc_id now)
   | Persisted_page { request; result } ->
-      let state = answered state (Page request.request_id) in
-      Ctx.set_state ctx state;
       let guard = collection_guard state request.rpc_id request.request_id in
       let spent =
         match result with
@@ -386,87 +294,82 @@ let reduce (ctx : ctx) (action : action) (meta : Meta.t) =
               Commitment_set.empty chunk.utxos
         | _ -> Commitment_set.empty
       in
-      to_wallet_send ctx (W.Owned_chunk { request; result; guard; spent })
-  | Proved { request_id; rpc_id; result } ->
-      let state = answered state (Proof request_id) in
-      Ctx.set_state ctx state;
-      let rpc_pending = rpc_pending state rpc_id in
-      to_wallet_send ctx
-        (match result with
-        | Ok tx -> W.Prepared { request_id; rpc_id; tx; rpc_pending }
-        | Error error -> W.Proving_rejected { request_id; rpc_id; error; rpc_pending })
-  | Collect request ->
-      let deadline = await_answer ctx request.rpc_id (Page request.request_id) in
-      Ctx.emit_effect ctx (Collect request);
-      Ctx.emit_effect ctx (Arm { deadline })
-  | Prove request ->
-      let deadline = await_answer ctx request.rpc_id (Proof request.request_id) in
-      Ctx.emit_effect ctx (Prove request);
-      Ctx.emit_effect ctx (Arm { deadline })
+      Page_facts { guard; spent }
+  | Scan_mempool { request } ->
+      let guard = collection_guard state request.rpc_id request.request_id in
+      let chunk =
+        if guard = Guard_continue then
+          Some
+            (Mempool.owned_outputs_chunk state.mempool request.cursor
+               request.max_scan_positions request.max_matches)
+        else None
+      in
+      Mempool_facts { guard; chunk }
+  | Proved { rpc_id; _ } -> Proved_facts { rpc_pending = rpc_pending state rpc_id }
+  | Cancel _ | Continue_scans | Expired _ | Rejected _ -> Nothing
+
+(* A send's hydration ended: its deadline goes. *)
+let hydration_ended state rpc_id =
+  {
+    state with
+    deadlines = Pending.retain (fun _ awaited -> awaited.rpc_id <> rpc_id) state.deadlines;
+  }
+
+let is_enabled state (action : action) _ =
+  match action with
+  | Send { rpc_id; _ } -> not (Rpc_map.mem rpc_id state.rpc)
+  | Cancel { rpc_id } -> has_work state.wallet_send rpc_id
+  | _ -> true
+
+let reduce (ctx : ctx) (action : action) _ =
+  let state = Ctx.state ctx in
+  match action with
+  | Send { rpc_id; req } ->
+      Ctx.set_state ctx
+        { state with rpc = Rpc_map.add rpc_id { req; status = Pending } state.rpc };
+      Ctx.to_child ctx wallet_send_slot (Start { rpc_id })
+  | Cancel { rpc_id } ->
+      (* Nothing of the cancelled work is awaited any more. *)
+      Ctx.set_state ctx (hydration_ended state rpc_id);
+      ignore (Ctx.reduce_child ctx wallet_send_slot (Cancel { rpc_id }))
+  | Check_timeouts -> Ctx.to_child ctx wallet_send_slot Continue_scans
   | Expired { deadline } -> (
       match Pending.take deadline state.deadlines with
-      (* An answer that came in time cleared its deadline: stale. *)
+      (* A hydration that ended in time cleared its deadline: stale. *)
       | None -> ()
-      | Some (awaited, deadlines) ->
-          let state = { state with deadlines } in
-          Ctx.set_state ctx state;
-          (* So is one whose attempt has ended since, whatever ended it. *)
-          if still_awaited state awaited then (
-            let rpc_id = awaited.rpc_id in
-            Ctx.set_state ctx (drop_deadlines state (fun a -> a.rpc_id <> rpc_id));
-            to_wallet_send ctx (W.Cancel { rpc_id });
-            Ctx.emit_action ctx
-              (Respond { rpc_id; response = rejected "timed out waiting for an answer" }))
-      )
+      | Some ({ rpc_id; query }, deadlines) ->
+          Ctx.set_state ctx { state with deadlines };
+          if L.hydration_query state.ledger rpc_id = Some query then (
+            ignore (Ctx.reduce_child ctx wallet_send_slot (Cancel { rpc_id }));
+            Ctx.emit_action ctx (Respond { rpc_id; response = rejected W.timed_out })))
   | Hydration_query { rpc_id; anchor_root; selection_error } ->
-      to_ledger ctx (hydration_query state rpc_id anchor_root selection_error)
-  | Hydration_forget { rpc_id } -> to_ledger ctx (L.Forget { rpc_id })
-  | Ledger output -> (
-      match output with
-      | L.Request { job = Job_id j; peer; request } ->
-          ignore
-            (Ctx.reduce_child ctx peers_slot
-               (P.Request { peer; correlation = Correlation j; request }))
-      (* A hydration began: the send is syncing, and waits for it at most
-         [answer_timeout]. *)
-      | Syncing { rpc_id; query } ->
-          (match Rpc_map.find_opt rpc_id state.rpc with
-          | Some rpc ->
-              Ctx.set_state ctx
-                {
-                  state with
-                  rpc = Rpc_map.add rpc_id { rpc with status = Syncing } state.rpc;
-                }
-          | None -> ());
-          let deadline = await_answer ctx rpc_id (Hydration query) in
-          Ctx.emit_effect ctx (Arm { deadline })
-      | Retry { rpc_id } ->
-          let state = hydration_ended state rpc_id in
-          Ctx.set_state ctx state;
-          if rpc_pending state rpc_id then Ctx.emit_action ctx (Start { rpc_id })
-      | Rejected { rpc_id; error } ->
-          let state = hydration_ended state rpc_id in
-          Ctx.set_state ctx state;
-          if rpc_pending state rpc_id then
-            to_wallet_send ctx (W.Rejected { rpc_id; error }))
-  | Peers output ->
-      to_ledger ctx
-        (match output with
-        | P.Started { correlation = Correlation c; peer; request_id; request } ->
-            L.Started { job = Job_id c; peer; request_id; request }
-        | Answered { correlation = Correlation c; peer; request_id; answer } ->
-            L.Answered { job = Job_id c; peer; request_id; answer }
-        | Failed { correlation = Correlation c; peer; request_id; error } ->
-            L.Failed { job = Job_id c; peer; request_id; error }
-        | Refused { correlation = Correlation c; peer } ->
-            L.Refused { job = Job_id c; peer }
-        | Gone { peer } -> L.Peer_gone { peer })
+      let query = hydration_query state rpc_id anchor_root selection_error in
+      ignore (Ctx.reduce_child ctx ledger_slot query)
+  (* The send is syncing, and waits for the hydration at most
+     [W.answer_timeout]. *)
+  | Hydration_began { rpc_id; query } ->
+      let deadline = Ctx.new_request ctx in
+      let syncing = Option.map (fun rpc -> { rpc with status = Syncing }) in
+      Ctx.set_state ctx
+        {
+          state with
+          rpc = Rpc_map.update rpc_id syncing state.rpc;
+          deadlines = Pending.add deadline { rpc_id; query } state.deadlines;
+        };
+      Ctx.emit_effect ctx (Arm { deadline })
+  | Hydration_ended { rpc_id; error } ->
+      Ctx.set_state ctx (hydration_ended state rpc_id);
+      if rpc_pending state rpc_id then
+        Ctx.to_child ctx wallet_send_slot
+          (match error with
+          | None -> Start { rpc_id }
+          | Some error -> Rejected { rpc_id; error })
   | Submit tx ->
       Ctx.set_state ctx { state with mempool = Mempool.submit state.mempool tx }
   (* The answer finishes the RPC: the request goes, and wallet send is told
      to cancel whatever it still holds for it. *)
   | Respond { rpc_id; response } ->
-      let state = drop_deadlines state (fun a -> a.rpc_id <> rpc_id) in
+      let state = hydration_ended state rpc_id in
       if Rpc_map.mem rpc_id state.rpc then (
         Ctx.set_state ctx { state with rpc = Rpc_map.remove rpc_id state.rpc };
         Ctx.emit_effect ctx (Respond { rpc_id; response });
@@ -486,26 +389,41 @@ let reduce (ctx : ctx) (action : action) (meta : Meta.t) =
 let handle ctx (eff : effect_) _ =
   let service : services = Effect_ctx.service ctx in
   match eff with
-  | Collect request -> service.collect request (Effect_ctx.reply ctx collected_message)
-  | Prove request -> service.prove request (Effect_ctx.reply ctx proved_message)
   | Respond { rpc_id; response } -> service.respond rpc_id response
   | Arm { deadline } ->
       let reply = Effect_ctx.reply ctx Timer.fired in
-      Timer.after service.timer ~delay:answer_timeout reply deadline
+      Timer.after service.timer ~delay:W.answer_timeout reply deadline
 
-(* Wallet send's Outputs become the node's Actions, in order. *)
 let lower_wallet_send _ (output : W.output) port =
-  Port.emit_action port
+  match output with
+  | Hydration_query { rpc_id; anchor_root; selection_error } ->
+      Port.emit_action port (Hydration_query { rpc_id; anchor_root; selection_error })
+  | Hydration_forget { rpc_id } -> Port.to_child port ledger_slot (Forget { rpc_id })
+  | Submit tx -> Port.emit_action port (Submit tx)
+  | Respond { rpc_id; response } -> Port.emit_action port (Respond { rpc_id; response })
+
+let lower_ledger _ (output : L.output) port =
+  match output with
+  | Request { job = Job_id j; peer; request } ->
+      Port.to_child port peers_slot
+        (Request { peer; correlation = Correlation j; request })
+  | Syncing { rpc_id; query } -> Port.emit_action port (Hydration_began { rpc_id; query })
+  | Retry { rpc_id } -> Port.emit_action port (Hydration_ended { rpc_id; error = None })
+  | Rejected { rpc_id; error } ->
+      Port.emit_action port (Hydration_ended { rpc_id; error = Some error })
+
+(* The network's answers are partial-ledger sync's. *)
+let lower_peers _ (output : P.output) port =
+  Port.to_child port ledger_slot
     (match output with
-    | Collect request -> (Collect request : action)
-    | Scan_mempool request -> Scan_mempool { request }
-    | Prove request -> Prove request
-    | Restart { rpc_id } -> Start { rpc_id }
-    | Hydration_query { rpc_id; anchor_root; selection_error } ->
-        Hydration_query { rpc_id; anchor_root; selection_error }
-    | Hydration_forget { rpc_id } -> Hydration_forget { rpc_id }
-    | Submit tx -> Submit tx
-    | Respond { rpc_id; response } -> Respond { rpc_id; response })
+    | Started { correlation = Correlation c; peer; request_id; request } ->
+        L.Started { job = Job_id c; peer; request_id; request }
+    | Answered { correlation = Correlation c; peer; request_id; answer } ->
+        Answered { job = Job_id c; peer; request_id; answer }
+    | Failed { correlation = Correlation c; peer; request_id; error } ->
+        Failed { job = Job_id c; peer; request_id; error }
+    | Refused { correlation = Correlation c; peer } -> Refused { job = Job_id c; peer }
+    | Gone { peer } -> Peer_gone { peer })
 
 let component : (state, services, action, effect_, never) Component.t =
   Component.make ~name:"node" ~actions:action_message ~effects:effect_message
@@ -516,29 +434,16 @@ let component : (state, services, action, effect_, never) Component.t =
           (Lens.field
              ~get:(fun s -> s.wallet_send)
              ~set:(fun s wallet_send -> { s with wallet_send }))
+        ~service:send_services ~guard:may_send
+        ~facts:(Facts.bind W.facts send_facts)
         ~on_output:lower_wallet_send ();
       Registrar.child r ledger_slot
         ~lens:
           (Lens.field ~get:(fun s -> s.ledger) ~set:(fun s ledger -> { s with ledger }))
-        ~service:ledger_services
-        ~on_output:(fun _ output port -> Port.emit_action port (Ledger output))
-        ();
+        ~service:ledger_services ~on_output:lower_ledger ();
       Registrar.child r peers_slot
         ~lens:(Lens.field ~get:(fun s -> s.peers) ~set:(fun s peers -> { s with peers }))
-        ~service:peers_services
-        ~on_output:(fun _ output port -> Port.emit_action port (Peers output))
-        ();
-      Registrar.event r collected_message (fun (event : collected) port ->
-          Port.emit_action port
-            (Persisted_page { request = event.request; result = event.result }));
-      Registrar.event r proved_message (fun (event : proved) port ->
-          Port.emit_action port
-            (Proved
-               {
-                 request_id = event.request_id;
-                 rpc_id = event.rpc_id;
-                 result = event.result;
-               }));
+        ~service:peers_services ~on_output:lower_peers ();
       Registrar.event r Timer.fired (fun (fired : Timer.fired) port ->
           Port.emit_action port (Expired { deadline = fired.request })))
     ()

@@ -5,6 +5,7 @@ open Causet_doc_examples.Scheduling_fragile
 open Causet_doc_examples.Scheduling_shelf
 open Causet_doc_examples.Addressing_pair
 open Causet_doc_examples.Addressing_wallet
+open Causet_doc_examples.Addressing_facts
 open Causet_doc_examples.Determinism_stamps
 open Causet_doc_examples.Observability_withdrawal
 open Causet_doc_examples.Observability_orders

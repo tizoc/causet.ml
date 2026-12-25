@@ -153,6 +153,9 @@ type mempool_transition =
   | Prove of prove_request
   | Mempool_hydrate of { anchor_root : root; selection_error : string }
 
+type answer = Page of Request_id.t | Proof of Request_id.t [@@deriving debug]
+type awaited = { rpc_id : rpc_id; answer : answer } [@@deriving debug]
+
 (* Deterministic correlation for the asynchronous wallet-send lifecycle. *)
 type t = {
   pending : phase Rpc_map.t;
@@ -160,6 +163,9 @@ type t = {
   rpc_by_owner : rpc_id Owner_map.t;
   mempool_scan_ready : Rpc_set.t;
   last_mempool_scan_rpc : rpc_id option;
+  deadlines : awaited Pending.t;
+      (** A deadline for every page and proof out, by the deadline's own ID: armed with
+          the request, cleared by its answer or with the work. *)
 }
 
 let empty =
@@ -169,6 +175,7 @@ let empty =
     rpc_by_owner = Owner_map.empty;
     mempool_scan_ready = Rpc_set.empty;
     last_mempool_scan_rpc = None;
+    deadlines = Pending.empty;
   }
 
 let has_work s rpc_id = Rpc_map.mem rpc_id s.pending || Rpc_map.mem rpc_id s.owner_by_rpc
@@ -511,10 +518,33 @@ let finish_proving s rpc_id request_id =
   if not (is_proving s rpc_id request_id) then None
   else Some (not_ready { s with pending = Rpc_map.remove rpc_id s.pending } rpc_id)
 
+let await_answer s deadline rpc_id answer =
+  { s with deadlines = Pending.add deadline { rpc_id; answer } s.deadlines }
+
+let answered s answer =
+  { s with deadlines = Pending.retain (fun _ a -> a.answer <> answer) s.deadlines }
+
+(* Whether the attempt that asked for this answer is still going. *)
+let awaits s { rpc_id; answer } =
+  match answer with
+  | Page attempt -> collection s rpc_id attempt <> None
+  | Proof attempt -> is_proving s rpc_id attempt
+
+let expired s deadline =
+  match Pending.take deadline s.deadlines with
+  | None -> (s, None)
+  | Some (awaited, deadlines) ->
+      let s = { s with deadlines } in
+      (s, if awaits s awaited then Some awaited.rpc_id else None)
+
+let awaited s = Pending.values s.deadlines
+
 (* The State with the RPC's work gone, and whether it had any. *)
 let cancel s rpc_id =
   let had_pending = Rpc_map.mem rpc_id s.pending in
   let had_owner = Rpc_map.mem rpc_id s.owner_by_rpc in
+  let deadlines = Pending.retain (fun _ a -> a.rpc_id <> rpc_id) s.deadlines in
+  let s = { s with deadlines } in
   let s = not_ready { s with pending = Rpc_map.remove rpc_id s.pending } rpc_id in
   (release_owner s rpc_id, had_pending || had_owner)
 
@@ -524,8 +554,9 @@ let pp_opt pp f = Causet.Debug.option pp f
 
 (* The structural invariants the lifecycle relies on: the two reservation
    maps are each other's inverse, so an owner has at most one send; every
-   send in progress holds its owner; and only an RPC collecting from the
-   mempool is ready for a mempool scan. *)
+   send in progress holds its owner; only an RPC collecting from the mempool
+   is ready for a mempool scan; and every deadline is for an answer still
+   waited for. *)
 let invariants s =
   let ( let* ) = Result.bind in
   let rec all f = function
@@ -533,6 +564,12 @@ let invariants s =
     | x :: rest ->
         let* () = f x in
         all f rest
+  in
+  let* () =
+    match List.find_opt (fun a -> not (awaits s a)) (awaited s) with
+    | Some leaked ->
+        Error (Format.asprintf "a deadline outlived its answer: %a" pp_awaited leaked)
+    | None -> Ok ()
   in
   let* () =
     all

@@ -33,8 +33,8 @@ type link = {
 type partial_write = rpc_id * Request_id.t * root * (int * utxo) list
 
 type msg =
-  | Collected of Node.collected reply * Node.collected
-  | Proved of Node.proved reply * Node.proved
+  | Collected of Send.collected reply * Send.collected
+  | Proved of Send.proved reply * Send.proved
   | Verified of L.verify_done reply * L.verify_done
   | Stored of { reply : L.stored reply; event : L.stored; write : partial_write option }
       (** A store's acknowledgement, and for the partial store its write, which becomes

@@ -108,15 +108,12 @@ let a_probe_hydrates_the_send_which_is_tried_again_once_both_stores_are_done () 
       if cache_first then ack_partial f true else ack_cache f true;
       Alcotest.(check int) "tried again" 2 (List.length f.record.collects);
       Alcotest.(check bool)
-        "no hydration deadline" false
-        (List.exists
-           (fun (a : Node.awaited) ->
-             match a.answer with Hydration _ -> true | _ -> false)
-           (Pending.values (st f).deadlines));
+        "no hydration deadline" true
+        (Pending.is_empty (st f).deadlines);
       (* One probe per send: still short of funds, it is rejected. *)
       let request = (List.nth f.record.collects 1).request in
       let result = page request [] 0 0 true in
-      ignore (dispatch f (Persisted_page { request; result }));
+      ignore (dispatch_wallet f (Persisted_page { request; result }));
       Alcotest.(check int) "no probe" 0 (List.length f.record.sends);
       Alcotest.(check int) "one response" 1 (List.length f.record.responses);
       Alcotest.(check bool) "insufficient" true (contains (first_error f) "insufficient"))
@@ -158,7 +155,7 @@ let another_start_waits_for_the_probe () =
   let f, _ = setup [ 30 ] in
   connect f 2 (st f).chain_root;
   reach_hydration f;
-  Alcotest.check outcome "start" Disabled (dispatch f (Start { rpc_id }));
+  Alcotest.check outcome "start" Disabled (dispatch_wallet f (Start { rpc_id }));
   Alcotest.(check int) "collects" 1 (List.length f.record.collects);
   Alcotest.(check int) "one probe out at a time" 1 (List.length f.record.sends)
 
@@ -298,10 +295,13 @@ let an_unseeded_wallet_waits_and_a_seeded_one_rejects () =
   ignore (Harness.dispatch f.node f.ledger Seeded);
   let request = (List.nth f.record.collects 1).request in
   let result = page request [] 0 0 true in
-  ignore (dispatch f (Persisted_page { request; result }));
+  ignore (dispatch_wallet f (Persisted_page { request; result }));
   Alcotest.(check bool) "insufficient" true (contains (first_error f) "insufficient");
   Alcotest.(check bool) "forgotten" true (L.forgotten (st f).ledger rpc_id);
-  Alcotest.(check bool) "no deadlines" true (Pending.is_empty (st f).deadlines)
+  Alcotest.(check bool) "no deadlines" true (Pending.is_empty (st f).deadlines);
+  Alcotest.(check int)
+    "no page or proof awaited" 0
+    (List.length (State.awaited (st f).wallet_send))
 
 (* Regression: a store acknowledgement names its hydration. One of a
    hydration cancelled since cannot end the one that replaced it, at the
@@ -341,7 +341,7 @@ let a_lost_verification_does_not_hold_its_peer_after_the_send_ends () =
   | [ (_, { phase = Verify_pending _; _ }) ] -> ()
   | _ -> Alcotest.fail "verifying");
   (* The verifier never answers; the send times out. *)
-  Clock.Manual.advance f.clock Node.answer_timeout;
+  Clock.Manual.advance f.clock Send.answer_timeout;
   ignore (Harness.fire_timers f.node);
   deliver_all f;
   Alcotest.(check int) "one response" 1 (List.length f.record.responses);
@@ -362,7 +362,7 @@ let a_failed_partial_write_can_be_probed_again () =
   ignore (dispatch f (Send { rpc_id = second_rpc_id; req = request }));
   let next = (last f.record.collects).request in
   let result = page next [] 0 0 true in
-  ignore (dispatch f (Persisted_page { request = next; result }));
+  ignore (dispatch_wallet f (Persisted_page { request = next; result }));
   Alcotest.(check int) "one response" 1 (List.length f.record.responses);
   Alcotest.(check int) "probed again at the same root" 1 (List.length f.record.sends)
 

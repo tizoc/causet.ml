@@ -57,6 +57,14 @@ type problem =
   | Root_has_outputs
   | Slot_bound_twice of string
   | No_lowerer of string
+  | No_facts of string
+      (** The component at this path reads facts ([~reads]) and its slot binds none, or it
+          is the root, which no slot holds. *)
+  | Undeclared_facts of string
+      (** The slot at this path binds facts and its component does not declare that it
+          reads them ([~reads]), so another slot could omit them unreported. *)
+  | Other_facts of { path : string; reads : string; bound : string }
+      (** The slot binds facts under another key than its component reads. *)
   | Event_registered_twice of { path : string; event : string }
   | Instance_collision of { first : string; second : string }
   | No_service_projection of { path : string; at : string }
@@ -75,6 +83,63 @@ val problem_message : problem -> string
 
 (** {1 Components} *)
 
+(** Facts: what a component's reducer is told about the rest of the application.
+
+    A component sees only its own State. What else a transition depends on (a sibling's
+    State, the chain's tip) its parent can read, so the slot computes it
+    ({!Registrar.child}'s [~facts]), from the parent's State and the Action, just before
+    each of the component's reducers runs. That holds on every route, the component's own
+    queued Actions and its Events' included, so facts are never stale, as a copy carried
+    in a queued Action can be.
+
+    {[
+      type limit = { jobs : int } [@@deriving debug]
+
+      let limit : limit Facts.t = Facts.declare ~pp:pp_limit "worker.limit"
+
+      let worker =
+        Component.make ~reads:limit
+          ~reduce:(fun ctx (Finished job) _ ->
+            let { jobs } = Ctx.facts ctx limit in
+            Ctx.update ctx (fun s ->
+                let running = List.filter (( <> ) job) s.running in
+                { running; idle = List.length running < jobs })) (* ... *)
+          (* in the parent's register *)
+          Registrar.child r worker_slot
+          ~facts:(Facts.bind limit (fun app _action _now -> { jobs = app.jobs }))
+      (* ... *)
+    ]}
+
+    {b Facts are inputs, not answers.} They are computed before the reducer changes
+    anything, so whatever the slot works out from this component's own State is out of
+    date once the reducer changes that State. Give the sibling's side of the question (the
+    tip, a flag, a count) and let the reducer combine it with its State when it is ready
+    to; no other component can change until the reducer ends, so the sibling's side stays
+    true. Above, the slot tells the limit, not whether another job may start.
+
+    {b Facts are computed for every admitted Action}, so keep them cheap: flags, counts,
+    hashes, a part of the State as it is. When only some Actions need more, match on the
+    Action. A look-up that is large, or that needs what the reducer has just worked out,
+    belongs to the component that holds the data: send it an Output. *)
+module Facts : sig
+  type 'f t
+  (** The key of facts of type ['f]. Declare it once, at the top level, beside the
+      component that reads it: two [declare]s make two keys, whatever their names. *)
+
+  val declare : ?pp:(Format.formatter -> 'f -> unit) -> string -> 'f t
+  (** [declare ~pp name] is a new key. Its name is what problems and exceptions show; [pp]
+      is how observers print the facts, [_] by default. *)
+
+  val name : _ t -> string
+
+  type ('s, 'a) binding
+  (** How a slot computes its child's facts, from the parent's State ['s] and the child's
+      Action ['a]. *)
+
+  val bind : 'f t -> ('s -> 'a -> timestamp -> 'f) -> ('s, 'a) binding
+  (** [bind key compute] computes [key]'s facts. [compute] is pure, like a guard. *)
+end
+
 type ('s, 'svc, 'a, 'e, 'o) component
 (** A component with State ['s], Service ['svc], Actions ['a], Effects ['e] and Outputs
     ['o]. *)
@@ -89,8 +154,10 @@ type ('s, 'svc, 'a, 'e, 'o) effect_ctx
 type ('s, 'svc, 'a, 'e, 'o) registrar
 (** What a component's [register] declares through. *)
 
-type 'a port
-(** What a lowerer or an Event adapter emits Actions of type ['a] through. *)
+type ('p, 'a) port
+(** What a lowerer or an Event adapter emits Actions through: those of its component, of
+    type ['a], and those of the component's children. ['p] is the component's five types,
+    as a tuple, so that only its own slots fit. *)
 
 type (+'p, 'cs, 'csvc, 'ca, 'ce, 'co) child
 (** A slot of parent ['p] (its five types, as a tuple) holding a child component of the
@@ -108,15 +175,17 @@ val component :
   actions:'a Message.t ->
   effects:'e Message.t ->
   outputs:'o Message.t ->
+  ?reads:_ Facts.t ->
   ?is_enabled:('s -> 'a -> timestamp -> bool) ->
   reduce:(('s, 'svc, 'a, 'e, 'o) ctx -> 'a -> Meta.t -> unit) ->
   ?handle:(('s, 'svc, 'a, 'e, 'o) effect_ctx -> 'e -> Meta.t -> unit) ->
   ?register:(('s, 'svc, 'a, 'e, 'o) registrar -> unit) ->
   unit ->
   ('s, 'svc, 'a, 'e, 'o) component
-(** A component. [is_enabled] is its own admission check, [true] by default; [reduce] runs
-    for each admitted Action; [handle] runs its Effects; [register] declares its children
-    and the Events it adapts. *)
+(** A component. [reads] declares the facts its reducer reads ({!Ctx.facts}), which its
+    slot computes ({!Registrar.child}'s [~facts]). [is_enabled] is its own admission
+    check, [true] by default; [reduce] runs for each admitted Action; [handle] runs its
+    Effects; [register] declares its children and the Events it adapts. *)
 
 val component_name : (_, _, _, _, _) component -> string
 
@@ -144,6 +213,13 @@ module Ctx : sig
   val meta : _ ctx -> Meta.t
   (** This execution's metadata. *)
 
+  val facts : _ ctx -> 'f Facts.t -> 'f
+  (** What the parent's slot computed for this Action ({!Facts}). Raises
+      [Invalid_argument], which faults the Store, when nothing supplied it or it was
+      supplied under another key. In a Store, {!Registry.freeze} rules both out for the
+      key a component declares ([~reads]); under a {!Harness}, the test supplies them
+      ({!Harness.facts}). *)
+
   val new_request : _ ctx -> Request_id.t
   (** A request ID unique in this execution, shared with children called inline; only
       before the first emission. *)
@@ -159,9 +235,11 @@ module Ctx : sig
 
       The child's checks run first, in a Store's order: its State is there, its root guard
       (only when this is the root's context, the one that holds the whole State; see
-      {!Registry.admit}), the slot guard, its own [is_enabled]. An exception raised in
-      them, or in the child's reducer, propagates through this call to the reducer that
-      made it, like any exception there; uncaught, it faults the Store. *)
+      {!Registry.admit}), the slot guard, its own [is_enabled]. Then the slot computes the
+      child's facts, if it reads any, from this component's State as changed so far. An
+      exception raised in any of these, or in the child's reducer, propagates through this
+      call to the reducer that made it, like any exception there; uncaught, it faults the
+      Store. *)
 
   val emit_action : (_, _, 'a, _, _) ctx -> 'a -> unit
   (** Queues an Action for this component, admitted when its turn comes. From here on the
@@ -182,9 +260,17 @@ module Ctx : sig
 end
 
 module Port : sig
-  type 'a t = 'a port
+  type ('p, 'a) t = ('p, 'a) port
 
-  val emit_action : 'a port -> 'a -> unit
+  val emit_action : (_, 'a) port -> 'a -> unit
+  (** Queues an Action for the port's component. *)
+
+  val to_child : ('p, _) port -> ('p, _, _, 'ca, _, _) child -> 'ca -> unit
+  (** Queues an Action for the child at a slot, without one of the port's own component to
+      forward it: for an Output or Event that another child acts on and this component has
+      nothing to decide or record about. The child's guards and [is_enabled] check it as
+      its turn comes, as they check any queued Action; its origin is the Output or Event.
+  *)
 end
 
 (** {1 The Event bus} *)
@@ -372,19 +458,25 @@ module Registrar : sig
     lens:('s, 'cs) lens ->
     ?service:('svc -> 'csvc) ->
     ?guard:('s -> 'ca -> timestamp -> bool) ->
+    ?facts:('s, 'ca) Facts.binding ->
     ?on_output:
       (('s * 'svc * 'a * 'e * 'o, 'cs, 'csvc, 'ca, 'ce, 'co) child ->
       'co ->
-      'a port ->
+      ('s * 'svc * 'a * 'e * 'o, 'a) port ->
       unit) ->
     unit ->
     unit
   (** Declares the child at [slot], its State projected by [lens], its Service by
-      [service]; a [guard] on every route into it, reading this component's State; and the
-      lowerer for its Outputs, required when it has any. *)
+      [service]; a [guard] on every route into it, reading this component's State; the
+      [facts] it reads ({!Facts}), computed from this component's State for each Action
+      admitted to the child, just before its reducer runs; and the lowerer for its
+      Outputs, required when it has any. *)
 
   val event :
-    ('s, 'svc, 'a, 'e, 'o) registrar -> 'ev Message.t -> ('ev -> 'a port -> unit) -> unit
+    ('s, 'svc, 'a, 'e, 'o) registrar ->
+    'ev Message.t ->
+    ('ev -> ('s * 'svc * 'a * 'e * 'o, 'a) port -> unit) ->
+    unit
   (** Declares that this component adapts Events of type [msg] into its Actions. *)
 end
 
@@ -626,7 +718,11 @@ module Store : sig
     ('s, 'svc) store
 
   val state : ('s, _) store -> 's
+
   val services : (_, 'svc) store -> 'svc
+  (** The application's Services: the value given to the Store, for a host to use between
+      root inputs (to hand over a request, or shut down). It works on a faulted Store too.
+  *)
 
   val readiness : (_, _) store -> Readiness.t
   (** Readiness for this Store's bus, including closure on a fault. *)
@@ -722,6 +818,11 @@ module Harness : sig
   val next_time : t -> timestamp
   (** The time the next reduction would run at: [at]'s, or just after the last one when
       the clock stood still or stepped back. *)
+
+  val facts : t -> 'f Facts.t -> 'f -> unit
+  (** Supplies the facts of the next reducer to run, as the component's slot would compute
+      them. Each reducer has its own: supply them again before the next. A refused Action
+      runs no reducer and leaves them. *)
 
   val is_enabled : t -> ('s, _, 'a, _, _) component -> 's -> 'a -> bool
 

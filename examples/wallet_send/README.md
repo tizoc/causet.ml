@@ -7,8 +7,9 @@ It is useful after the shop and P2P examples.
 Read in this order:
 
 1. [`state.ml`](state.ml): the send lifecycle and its transition helpers.
-2. [`send.ml`](send.ml): the component and its ordered emissions.
-3. [`node.ml`](node.ml): context, child integration and I/O ownership.
+2. [`send.ml`](send.ml): the component, its facts, its I/O and its ordered
+   emissions.
+3. [`node.ml`](node.ml): the facts, guards and Outputs that connect the children.
 4. `test/`: focused transitions, deadlines, probe lifecycle, then the
    simulated world and generated scenarios.
 

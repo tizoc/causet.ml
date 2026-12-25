@@ -7,7 +7,7 @@ open Kernel_state
 (* Registration *)
 
 let new_mount (type s svc a e o) (comp : (s, svc, a, e, o) component) path parent ~lens
-    ~service ~guard ~lower =
+    ~service ~guard ~facts ~lower =
   {
     path;
     instance = Xxh3.hash64 path;
@@ -21,9 +21,11 @@ let new_mount (type s svc a e o) (comp : (s, svc, a, e, o) component) path paren
     guard;
     root_guard = None;
     lower;
+    reads = comp.reads_facts;
+    facts;
     events = [];
     run =
-      (fun core mount exec st payload meta ->
+      (fun core mount exec st payload facts meta ->
         let s = unwrap comp.state_id st in
         let a = P.get_exn comp.actions payload in
         let ctx =
@@ -31,6 +33,7 @@ let new_mount (type s svc a e o) (comp : (s, svc, a, e, o) component) path paren
             cstate = s;
             cphase = Mutating;
             cmeta = meta;
+            cfacts = facts;
             ccomp = comp;
             backend = In_store (core, exec);
             cmount = mount;
@@ -89,13 +92,17 @@ module Registrar = struct
 
   (* Declares the child at [slot], its State projected by [lens], its Service
      by [service]; a [guard] on every route into it, reading this
-     component's State; and the lowerer for its Outputs, required when it has
-     any. *)
+     component's State; the [facts] it reads; and the lowerer for its Outputs,
+     required when it has any. *)
   let child (type s svc a e o cs csvc ca ce co) (r : (s, svc, a, e, o) registrar)
       (slot : (s * svc * a * e * o, cs, csvc, ca, ce, co) child) ~(lens : (s, cs) lens)
       ?(service : (svc -> csvc) option) ?(guard : (s -> ca -> timestamp -> bool) option)
+      ?(facts : (s, ca) Facts.binding option)
       ?(on_output :
-         ((s * svc * a * e * o, cs, csvc, ca, ce, co) child -> co -> a port -> unit)
+         ((s * svc * a * e * o, cs, csvc, ca, ce, co) child ->
+         co ->
+         (s * svc * a * e * o, a) port ->
+         unit)
          option) () =
     check_live r;
     let b = r.builder in
@@ -127,12 +134,25 @@ module Registrar = struct
           (fun g d p now -> g (unwrap pc.state_id d) (P.get_exn cc.actions p) now)
           guard
       in
+      let efacts =
+        Option.map
+          (fun (Facts.Binding (key, compute)) ->
+            {
+              f_key = Facts.Any key;
+              compute =
+                (fun d p now ->
+                  Facts.told key
+                    (compute (unwrap pc.state_id d) (P.get_exn cc.actions p) now));
+            })
+          facts
+      in
       let elower =
         Option.map
-          (fun f exec parent origin p ->
+          (fun f proto exec parent origin p ->
             let o = P.get_exn cc.outputs p in
             f slot o
               {
+                pproto = proto;
                 pexec = exec;
                 ptarget = parent;
                 pmode = Lowering { origin; next = 0 };
@@ -143,14 +163,14 @@ module Registrar = struct
       let index = Dynarray.length b.bmounts in
       Dynarray.add_last b.bmounts
         (new_mount cc path (Some r.rmount) ~lens:(Some elens) ~service:eservice
-           ~guard:eguard ~lower:elower);
+           ~guard:eguard ~facts:efacts ~lower:elower);
       parent_def.children <- parent_def.children @ [ (slot.slot_name, index) ];
       run_register b index cc
 
   (* Accepts Events of [msg]'s type, turned into this component's Actions by
      [adapt]. *)
   let event (type s svc a e o ev) (r : (s, svc, a, e, o) registrar) (msg : ev P.t)
-      (adapt : ev -> a port -> unit) =
+      (adapt : ev -> (s * svc * a * e * o, a) port -> unit) =
     check_live r;
     let def = Dynarray.get r.builder.bmounts r.rmount in
     let uid = Type.Id.uid msg.id in
@@ -164,9 +184,10 @@ module Registrar = struct
               ev_uid = uid;
               ev_name = msg.name;
               adapt =
-                (fun exec mount instance p ->
+                (fun proto exec mount instance p ->
                   adapt (P.get_exn msg p)
                     {
+                      pproto = proto;
                       pexec = exec;
                       ptarget = mount;
                       pmode = Adapting instance;
@@ -244,7 +265,8 @@ module Registry = struct
       if not (P.is_never comp.outputs) then error b Root_has_outputs;
       reg.root_ids <- Some (comp.state_id, comp.service_id);
       Dynarray.add_last b.bmounts
-        (new_mount comp "/" None ~lens:None ~service:None ~guard:None ~lower:None);
+        (new_mount comp "/" None ~lens:None ~service:None ~guard:None ~facts:None
+           ~lower:None);
       Registrar.run_register b 0 comp)
 
   (* Sets a root guard on the mount at [path], resolved by [freeze]: a check
@@ -292,6 +314,17 @@ module Registry = struct
             | Error p -> add p)
           (List.rev reg.root_guards)
     | _ -> ());
+    Array.iter
+      (fun def ->
+        match (def.reads, def.facts) with
+        | None, None -> ()
+        | Some _, None -> add (No_facts def.path)
+        | None, Some _ -> add (Undeclared_facts def.path)
+        | Some (Facts.Any reads), Some { f_key = Facts.Any bound; _ } ->
+            if Type.Id.uid reads.id <> Type.Id.uid bound.id then
+              add
+                (Other_facts { path = def.path; reads = reads.name; bound = bound.name }))
+      mounts;
     Array.iter
       (fun def ->
         if def.has_effects then

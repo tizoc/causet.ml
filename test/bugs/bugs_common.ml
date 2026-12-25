@@ -18,6 +18,7 @@ let boundary_string = function
 
 let phase_string = function
   | Observe.Admission -> "Admission"
+  | Facts -> "Facts"
   | Reducer -> "Reducer"
   | Handler -> "Handler"
   | Adapter -> "Adapter"

@@ -18,6 +18,7 @@
 open Ids
 open Observe
 module P = Message
+module Facts = Kernel_facts
 
 (* A value of some type, with the witness to get it back. *)
 type dyn = Dyn : 'a Type.Id.t * 'a -> dyn
@@ -132,6 +133,13 @@ type problem =
   | Root_has_outputs  (** The root reports Outputs, but it has no parent to lower them. *)
   | Slot_bound_twice of string  (** Two slots of one parent share a name. *)
   | No_lowerer of string  (** The child reports Outputs and the slot binds no lowerer. *)
+  | No_facts of string
+      (** The component reads facts and its slot binds none, or it is the root, which no
+          slot holds. *)
+  | Undeclared_facts of string
+      (** The slot binds facts and the component does not declare that it reads them. *)
+  | Other_facts of { path : string; reads : string; bound : string }
+      (** The slot binds facts under another key than the component reads. *)
   | Event_registered_twice of { path : string; event : string }
   | Instance_collision of { first : string; second : string }
   | No_service_projection of { path : string; at : string }
@@ -151,6 +159,12 @@ let problem_message = function
   | Root_has_outputs -> "the root component's Output must be never"
   | Slot_bound_twice path -> Printf.sprintf "slot %s bound twice" path
   | No_lowerer path -> Printf.sprintf "%s reports Outputs but has no lowerer" path
+  | No_facts path -> Printf.sprintf "%s reads facts but no slot binds them" path
+  | Undeclared_facts path ->
+      Printf.sprintf "%s is given facts but does not declare that it reads them (~reads)"
+        path
+  | Other_facts { path; reads; bound } ->
+      Printf.sprintf "%s reads the facts %s but its slot binds %s" path reads bound
   | Event_registered_twice { path; event } ->
       Printf.sprintf "%s registered Event %s twice" path event
   | Instance_collision { first; second } ->
@@ -239,10 +253,17 @@ type erased_lens = { lget : dyn -> dyn option; lset : dyn -> dyn -> dyn }
 type event_binding = {
   ev_uid : int;
   ev_name : string;
-  adapt : exec -> int -> instance_id -> P.payload -> unit;
+  adapt : protocol -> exec -> int -> instance_id -> P.payload -> unit;
 }
 
-type mount_def = {
+(* A slot's facts: their key, and how to compute them from the parent's State
+   and the child's Action. *)
+and facts_binding = {
+  f_key : Facts.any;
+  compute : dyn -> P.payload -> timestamp -> Facts.told;
+}
+
+and mount_def = {
   path : string;
   instance : instance_id;
   parent : int option;
@@ -256,9 +277,11 @@ type mount_def = {
   root_guard : (dyn -> dyn -> P.payload -> timestamp -> bool) option;
       (** The application's guard on this mount ([Registry.admit]), set at freeze: it
           reads the whole State, then the mount's own. *)
-  lower : (exec -> int -> Meta.origin -> P.payload -> unit) option;
+  lower : (protocol -> exec -> int -> Meta.origin -> P.payload -> unit) option;
+  reads : Facts.any option;  (** The facts the component declares that it reads. *)
+  facts : facts_binding option;  (** How the parent's slot computes them. *)
   mutable events : event_binding list;
-  run : core -> int -> exec -> dyn -> P.payload -> Meta.t -> unit;
+  run : core -> int -> exec -> dyn -> P.payload -> Facts.told option -> Meta.t -> unit;
   handle : core -> int -> P.payload -> Meta.t -> unit;
   admit : dyn -> P.payload -> timestamp -> bool;
 }
@@ -285,6 +308,7 @@ and listeners = {
   on_event_settled : Observe.t array;
   on_action_refused : Observe.t array;
   on_inline_action : Observe.t array;
+  on_facts : Observe.t array;
   on_fault : Observe.t array;
   on_bus : Observe.t array;
   on_bug : Observe.t array;
@@ -337,6 +361,7 @@ type ('s, 'svc, 'a, 'e, 'o) component = {
   actions : 'a P.t;
   effects : 'e P.t;
   outputs : 'o P.t;
+  reads_facts : Facts.any option;
   is_enabled : 's -> 'a -> timestamp -> bool;
   reduce : ('s, 'svc, 'a, 'e, 'o) ctx -> 'a -> Meta.t -> unit;
   handle : ('s, 'svc, 'a, 'e, 'o) effect_ctx -> 'e -> Meta.t -> unit;
@@ -349,6 +374,7 @@ and ('s, 'svc, 'a, 'e, 'o) ctx = {
   mutable cstate : 's;
   mutable cphase : ctx_phase;
   cmeta : Meta.t;
+  cfacts : Facts.told option;  (** What the slot computed for this Action. *)
   ccomp : ('s, 'svc, 'a, 'e, 'o) component;
   backend : backend;
   cmount : int;
@@ -398,8 +424,15 @@ and ('s, 'svc, 'a, 'e, 'o) registrar = {
 and builder = { bmounts : mount_def Dynarray.t; mutable errors : problem list }
 
 (* An Action-only port, given to an Output lowerer (scoped to the parent) or
-   an Event adapter (scoped to its own mount). *)
-type 'a port = { pexec : exec; ptarget : int; pmode : port_mode; paction : 'a P.t }
+   an Event adapter (scoped to its own mount). It queues Actions for that
+   component, whose types are ['p], and for its children. *)
+type ('p, 'a) port = {
+  pproto : protocol;
+  pexec : exec;
+  ptarget : int;
+  pmode : port_mode;
+  paction : 'a P.t;
+}
 
 and port_mode =
   | Lowering of { origin : Meta.origin; mutable next : int }
@@ -429,8 +462,8 @@ type ('s, 'svc, 'a, 'e, 'o) path = {
 
 let next_uid = Atomic.make 1
 
-let component ~name ~actions ~effects ~outputs ?(is_enabled = fun _ _ _ -> true) ~reduce
-    ?(handle = fun _ _ _ -> failwith "causet: this component handles no Effects")
+let component ~name ~actions ~effects ~outputs ?reads ?(is_enabled = fun _ _ _ -> true)
+    ~reduce ?(handle = fun _ _ _ -> failwith "causet: this component handles no Effects")
     ?(register = ignore) () =
   {
     uid = Atomic.fetch_and_add next_uid 1;
@@ -440,6 +473,7 @@ let component ~name ~actions ~effects ~outputs ?(is_enabled = fun _ _ _ -> true)
     actions;
     effects;
     outputs;
+    reads_facts = Option.map (fun key -> Facts.Any key) reads;
     is_enabled;
     reduce;
     handle;

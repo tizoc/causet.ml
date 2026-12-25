@@ -18,6 +18,7 @@ let boundary_debug = function
 
 let phase_debug = function
   | Observe.Admission -> "Admission"
+  | Observe.Facts -> "Facts"
   | Observe.Reducer -> "Reducer"
   | Observe.Handler -> "Handler"
   | Observe.Adapter -> "Adapter"

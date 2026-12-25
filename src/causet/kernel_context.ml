@@ -36,6 +36,26 @@ module Ctx = struct
   let update ctx f = set_state ctx (f (state ctx))
   let meta ctx = ctx.cmeta
 
+  (* What the parent's slot computed for this Action, under [key]: in a
+     Store, the one the component declares ([~reads]), which [freeze] checks
+     its slot binds. *)
+  let facts ctx (key : 'f Facts.t) : 'f =
+    live ctx "facts";
+    match ctx.cfacts with
+    | None ->
+        invalid_arg
+          (Printf.sprintf
+             "causet: no facts %s to read: never supplied (~reads and ~facts, or \
+              Harness.facts)"
+             (Facts.name key))
+    | Some told -> (
+        match Facts.get key told with
+        | Some facts -> facts
+        | None ->
+            invalid_arg
+              (Printf.sprintf "causet: facts read under %s, another key than supplied"
+                 (Facts.name key)))
+
   (* One counter per execution, shared with children called inline. *)
   let new_request ctx =
     mutating ctx "new_request";
@@ -168,11 +188,29 @@ module Ctx = struct
                          })
                        (fun (o : Observe.t) c p -> o.inline_action c p)
                        (P.payload cc.actions action));
+                  (* From this component's State as changed so far. *)
+                  let facts =
+                    Option.map
+                      (fun binding ->
+                        let told =
+                          Bug.attribute Facts ctx.cmount (fun () ->
+                              binding.compute parent_dyn (P.payload cc.actions action) now)
+                        in
+                        (let os = core.listen.on_facts in
+                         if Array.length os > 0 then
+                           tell os at Inline child
+                             (fun () -> facts_info def at told)
+                             (fun (o : Observe.t) i () -> o.facts i)
+                             ());
+                        told)
+                      def.facts
+                  in
                   let cctx =
                     {
                       cstate = cs;
                       cphase = Mutating;
                       cmeta = ctx.cmeta;
+                      cfacts = facts;
                       ccomp = cc;
                       backend = ctx.backend;
                       cmount = child;
@@ -280,14 +318,14 @@ module Ctx = struct
           }
         in
         Bug.tag Reducer ctx.cmount;
-        Bug.attribute Reducer parent (fun () -> lower exec parent origin payload)
+        Bug.attribute Reducer parent (fun () ->
+            lower core.proto exec parent origin payload)
 end
 
 module Port = struct
-  type 'a t = 'a port
+  type ('p, 'a) t = ('p, 'a) port
 
-  (* Queues an Action for the port's component. *)
-  let emit_action port action =
+  let push port target payload =
     let origin =
       match port.pmode with
       | Lowering l ->
@@ -305,9 +343,21 @@ module Port = struct
     Queue.push
       {
         q_category = Meta.Action;
-        q_target = port.ptarget;
-        q_payload = P.payload port.paction action;
+        q_target = target;
+        q_payload = payload;
         q_origin = origin;
       }
       port.pexec.fifo
+
+  (* Queues an Action for the port's component. *)
+  let emit_action port action = push port port.ptarget (P.payload port.paction action)
+
+  (* Queues an Action for the child at [slot], without one of the port's own
+     component to forward it. *)
+  let to_child (type p a cs csvc ca ce co) (port : (p, a) port)
+      (slot : (p, cs, csvc, ca, ce, co) child) (action : ca) =
+    let child =
+      Ctx.resolve_slot port.pproto port.ptarget slot.slot_name slot.slot_comp.uid
+    in
+    push port child (P.payload slot.slot_comp.actions action)
 end

@@ -71,6 +71,14 @@ type mempool_transition =
   | Prove of prove_request
   | Mempool_hydrate of { anchor_root : root; selection_error : string }
 
+(* Which answer a send waits for, by the attempt it answers. *)
+type answer =
+  | Page of Request_id.t  (** The next persisted page of a collection attempt. *)
+  | Proof of Request_id.t  (** The proof of an attempt. *)
+
+(* An answer a send waits for. *)
+type awaited = { rpc_id : rpc_id; answer : answer }
+
 (* Deterministic correlation for the asynchronous wallet-send lifecycle. *)
 type t
 
@@ -128,6 +136,19 @@ val finish_collecting : t -> rpc_id -> Request_id.t -> t option
 val is_proving : t -> rpc_id -> Request_id.t -> bool
 val finish_proving : t -> rpc_id -> Request_id.t -> t option
 
+(* The RPC now waits for an answer, until the deadline of this ID. *)
+val await_answer : t -> Request_id.t -> rpc_id -> answer -> t
+
+(* An awaited answer came: its deadline goes, and fires stale. *)
+val answered : t -> answer -> t
+
+(* A deadline fired: the send that still waits on its answer, if any. [None]
+   if the answer came in time, or its attempt has ended since. *)
+val expired : t -> Request_id.t -> t * rpc_id option
+
+(* The answers waited for. *)
+val awaited : t -> awaited list
+
 (* The State with the RPC's work gone, and whether it had any. *)
 val cancel : t -> rpc_id -> t * bool
 
@@ -136,6 +157,7 @@ val working : t -> rpc_id list
 
 (* The structural invariants the lifecycle relies on: the two reservation
    maps are each other's inverse, so an owner has at most one send; every
-   send in progress holds its owner; and only an RPC collecting from the
-   mempool is ready for a mempool scan. *)
+   send in progress holds its owner; only an RPC collecting from the mempool
+   is ready for a mempool scan; and every deadline is for an answer still
+   waited for. *)
 val invariants : t -> (unit, string) result

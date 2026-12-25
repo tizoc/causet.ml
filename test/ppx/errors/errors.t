@@ -119,6 +119,10 @@ A type the deriver cannot print, and a record's options on a variant:
                                                         ^^^^^^^^
   Error: ~kind names a record's kind: give a constructor [@kind]
   [1]
+
+Logged fields: a variant's are ones its constructors have, and an expression
+has a name and a type:
+
   $ cat > variant_fields.ml <<EOF
   > type a = Ping [@@deriving message ~name:"a" ~fields:peer]
   > EOF
@@ -126,5 +130,41 @@ A type the deriver cannot print, and a record's options on a variant:
   File "variant_fields.ml", line 1, characters 52-56:
   1 | type a = Ping [@@deriving message ~name:"a" ~fields:peer]
                                                           ^^^^
-  Error: ~fields names a record's fields: give a constructor [@fields]
+  Error: no constructor has the logged field peer; expressions go on the constructors
+  [1]
+  $ cat > variant_expr.ml <<EOF
+  > type a = Ping of { n : int } [@@deriving message ~name:"a" ~fields:(m = (n + 1 : int))]
+  > EOF
+  $ ./driver.exe -null -impl variant_expr.ml
+  File "variant_expr.ml", line 1, characters 72-85:
+  1 | type a = Ping of { n : int } [@@deriving message ~name:"a" ~fields:(m = (n + 1 : int))]
+                                                                              ^^^^^^^^^^^^^
+  Error: no constructor has the logged field m; expressions go on the constructors
+  [1]
+  $ cat > untyped.ml <<EOF
+  > type a = { n : int } [@@deriving message ~name:"a" ~fields:(m = n + 1)]
+  > EOF
+  $ ./driver.exe -null -impl untyped.ml
+  File "untyped.ml", line 1, characters 64-69:
+  1 | type a = { n : int } [@@deriving message ~name:"a" ~fields:(m = n + 1)]
+                                                                      ^^^^^
+  Error: expected a field, or an expression with its type, as in (List.length items : int), or debug or display of one
+  [1]
+  $ cat > unnamed.ml <<EOF
+  > type a = { n : int } [@@deriving message ~name:"a" ~fields:(n + 1 : int)]
+  > EOF
+  $ ./driver.exe -null -impl unnamed.ml
+  File "unnamed.ml", line 1, characters 59-72:
+  1 | type a = { n : int } [@@deriving message ~name:"a" ~fields:(n + 1 : int)]
+                                                                 ^^^^^^^^^^^^^
+  Error: a logged expression needs a name: name = (expression : type)
+  [1]
+  $ cat > missing.ml <<EOF
+  > type a = { n : int } [@@deriving message ~name:"a" ~fields:(m = peer)]
+  > EOF
+  $ ./driver.exe -null -impl missing.ml
+  File "missing.ml", line 1, characters 64-68:
+  1 | type a = { n : int } [@@deriving message ~name:"a" ~fields:(m = peer)]
+                                                                      ^^^^
+  Error: no field peer
   [1]
