@@ -1,0 +1,255 @@
+scenario facts
+exec 1 time 1002 Action /worker worker.take causal 1 origin - answers - depth 1
+compute worker asked 1
+facts /worker 63f7b8d8936714ad for 1 Told { parent: 0, asked: 1, at: 1002 }
+reduce worker asked 1 told 0
+finish 1
+settled 1
+refused /worker worker.take root by component at 1003
+refused /history keeper.keep root by guard at 1004
+refused /history keeper.keep root by root-guard at 1005
+exec 2 time 1006 Action /history keeper.keep causal 2 origin - answers - depth 1
+compute history asked 2
+facts /history 7ddb36d371aba7df for 2 Told { parent: 0, asked: 2, at: 1006 }
+reduce keeper asked 2 told 0
+finish 2
+settled 2
+refused /spare keeper.keep root by absent at 1007
+exec 3 time 1008 Action /worker worker.spread causal 3 origin - answers - depth 1
+compute worker asked 20
+facts /worker 63f7b8d8936714ad for 3 Told { parent: 0, asked: 20, at: 1008 }
+reduce worker asked 20 told 0
+finish 3
+exec 4 time 1009 Action /worker worker.take causal 3 origin 3/63f7b8d8936714ad/0/0 answers - depth 2
+compute worker asked 21
+facts /worker 63f7b8d8936714ad for 4 Told { parent: 0, asked: 21, at: 1009 }
+reduce worker asked 21 told 0
+finish 4
+settled 4
+exec 5 time 1010 Action /history keeper.keep causal 3 origin 3/63f7b8d8936714ad/1/0 answers - depth 2
+compute history asked 20
+facts /history 7ddb36d371aba7df for 5 Told { parent: 0, asked: 20, at: 1010 }
+reduce keeper asked 20 told 0
+finish 5
+settled 5
+exec 6 time 1011 Action / app.raise causal 3 origin 3/63f7b8d8936714ad/1/1 answers - depth 2
+finish 6
+settled 6
+exec 7 time 1012 Action /history keeper.keep causal 3 origin 3/63f7b8d8936714ad/1/2 answers - depth 2
+compute history asked 21
+facts /history 7ddb36d371aba7df for 7 Told { parent: 1, asked: 21, at: 1012 }
+reduce keeper asked 21 told 1
+finish 7
+settled 7
+refused /history keeper.keep queued 3/63f7b8d8936714ad/1/3 by guard at 1012
+exec 8 time 1013 Action /worker worker.take causal 3 origin 3/63f7b8d8936714ad/2/0 answers - depth 2
+compute worker asked 22
+facts /worker 63f7b8d8936714ad for 8 Told { parent: 1, asked: 22, at: 1013 }
+reduce worker asked 22 told 1
+finish 8
+settled 8
+exec 9 time 1014 Effect /worker worker.ask causal 3 origin 3/63f7b8d8936714ad/3/0 answers - depth 2
+exec 10 time 1015 Action /worker worker.take causal 9 origin 9/63f7b8d8936714ad/0/0 answers - depth 3
+compute worker asked 23
+facts /worker 63f7b8d8936714ad for 10 Told { parent: 1, asked: 23, at: 1015 }
+reduce worker asked 23 told 1
+finish 10
+settled 10
+finish 9
+settled 3
+exec 11 time 1016 Event /worker worker.answered causal 11 origin - answers 9 depth 1
+finish 11
+exec 12 time 1017 Action /worker/part keeper.keep causal 11 origin 11/63f7b8d8936714ad/0/0 answers - depth 2
+compute part asked 24
+facts /worker/part cbd5557edebee223 for 12 Told { parent: 4, asked: 24, at: 1017 }
+reduce keeper asked 24 told 4
+finish 12
+exec 13 time 1018 Action /worker worker.take causal 12 origin 12/cbd5557edebee223/0/0 answers - depth 3
+compute worker asked 24
+facts /worker 63f7b8d8936714ad for 13 Told { parent: 1, asked: 24, at: 1018 }
+reduce worker asked 24 told 1
+finish 13
+settled 13
+settled 12
+exec 14 time 1019 Action /worker worker.take causal 11 origin 11/63f7b8d8936714ad/1/0 answers - depth 2
+compute worker asked 25
+facts /worker 63f7b8d8936714ad for 14 Told { parent: 1, asked: 25, at: 1019 }
+reduce worker asked 25 told 1
+finish 14
+settled 14
+exec 15 time 1020 Action /worker/part keeper.keep causal 11 origin 11/63f7b8d8936714ad/2/0 answers - depth 2
+compute part asked 26
+facts /worker/part cbd5557edebee223 for 15 Told { parent: 6, asked: 26, at: 1020 }
+reduce keeper asked 26 told 6
+finish 15
+exec 16 time 1021 Action /worker worker.take causal 15 origin 15/cbd5557edebee223/0/0 answers - depth 3
+compute worker asked 26
+facts /worker 63f7b8d8936714ad for 16 Told { parent: 1, asked: 26, at: 1021 }
+reduce worker asked 26 told 1
+finish 16
+settled 16
+settled 15
+settled 11
+exec 17 time 1022 Action / app.send causal 17 origin - answers - depth 1
+finish 17
+exec 18 time 1023 Action /worker worker.take causal 17 origin 17/474292953285562e/0/0 answers - depth 2
+compute worker asked 30
+facts /worker 63f7b8d8936714ad for 18 Told { parent: 1, asked: 30, at: 1023 }
+reduce worker asked 30 told 1
+finish 18
+settled 18
+exec 19 time 1024 Action / app.raise causal 17 origin 17/474292953285562e/1/0 answers - depth 2
+finish 19
+settled 19
+exec 20 time 1025 Action /worker worker.take causal 17 origin 17/474292953285562e/2/0 answers - depth 2
+compute worker asked 31
+facts /worker 63f7b8d8936714ad for 20 Told { parent: 2, asked: 31, at: 1025 }
+reduce worker asked 31 told 2
+finish 20
+settled 20
+refused /worker worker.take queued 17/474292953285562e/3/0 by component at 1025
+refused /history keeper.keep queued 17/474292953285562e/4/0 by guard at 1025
+refused /history keeper.keep queued 17/474292953285562e/5/0 by root-guard at 1025
+refused /spare keeper.keep queued 17/474292953285562e/6/0 by absent at 1025
+settled 17
+exec 21 time 1026 Action / app.call causal 21 origin - answers - depth 1
+inline /worker worker.spread within 21
+compute worker asked 40
+facts /worker 63f7b8d8936714ad for 21 Told { parent: 3, asked: 40, at: 1026 }
+reduce worker asked 40 told 3
+inline /worker worker.call_part within 21
+compute worker asked 50
+facts /worker 63f7b8d8936714ad for 21 Told { parent: 4, asked: 50, at: 1026 }
+reduce worker asked 50 told 4
+inline /worker/part keeper.keep within 21
+compute part asked 51
+facts /worker/part cbd5557edebee223 for 21 Told { parent: 10, asked: 51, at: 1026 }
+reduce keeper asked 51 told 10
+refused /worker worker.take inline 21 by component at 1026
+finish 21
+exec 22 time 1027 Action /worker worker.take causal 21 origin 21/63f7b8d8936714ad/0/0 answers - depth 2
+compute worker asked 41
+facts /worker 63f7b8d8936714ad for 22 Told { parent: 4, asked: 41, at: 1027 }
+reduce worker asked 41 told 4
+finish 22
+settled 22
+exec 23 time 1028 Action /history keeper.keep causal 21 origin 21/63f7b8d8936714ad/1/0 answers - depth 2
+compute history asked 40
+facts /history 7ddb36d371aba7df for 23 Told { parent: 4, asked: 40, at: 1028 }
+reduce keeper asked 40 told 4
+finish 23
+settled 23
+exec 24 time 1029 Action / app.raise causal 21 origin 21/63f7b8d8936714ad/1/1 answers - depth 2
+finish 24
+settled 24
+exec 25 time 1030 Action /history keeper.keep causal 21 origin 21/63f7b8d8936714ad/1/2 answers - depth 2
+compute history asked 41
+facts /history 7ddb36d371aba7df for 25 Told { parent: 5, asked: 41, at: 1030 }
+reduce keeper asked 41 told 5
+finish 25
+settled 25
+refused /history keeper.keep queued 21/63f7b8d8936714ad/1/3 by guard at 1030
+exec 26 time 1031 Action /worker worker.take causal 21 origin 21/63f7b8d8936714ad/2/0 answers - depth 2
+compute worker asked 42
+facts /worker 63f7b8d8936714ad for 26 Told { parent: 5, asked: 42, at: 1031 }
+reduce worker asked 42 told 5
+finish 26
+settled 26
+exec 27 time 1032 Effect /worker worker.ask causal 21 origin 21/63f7b8d8936714ad/3/0 answers - depth 2
+exec 28 time 1033 Action /worker worker.take causal 27 origin 27/63f7b8d8936714ad/0/0 answers - depth 3
+compute worker asked 43
+facts /worker 63f7b8d8936714ad for 28 Told { parent: 5, asked: 43, at: 1033 }
+reduce worker asked 43 told 5
+finish 28
+settled 28
+finish 27
+exec 29 time 1034 Action /worker worker.take causal 21 origin 21/cbd5557edebee223/4/0 answers - depth 2
+compute worker asked 51
+facts /worker 63f7b8d8936714ad for 29 Told { parent: 5, asked: 51, at: 1034 }
+reduce worker asked 51 told 5
+finish 29
+settled 29
+settled 21
+exec 30 time 1035 Event /worker worker.answered causal 30 origin - answers 27 depth 1
+finish 30
+exec 31 time 1036 Action /worker/part keeper.keep causal 30 origin 30/63f7b8d8936714ad/0/0 answers - depth 2
+compute part asked 44
+facts /worker/part cbd5557edebee223 for 31 Told { parent: 14, asked: 44, at: 1036 }
+reduce keeper asked 44 told 14
+finish 31
+exec 32 time 1037 Action /worker worker.take causal 31 origin 31/cbd5557edebee223/0/0 answers - depth 3
+compute worker asked 44
+facts /worker 63f7b8d8936714ad for 32 Told { parent: 5, asked: 44, at: 1037 }
+reduce worker asked 44 told 5
+finish 32
+settled 32
+settled 31
+exec 33 time 1038 Action /worker worker.take causal 30 origin 30/63f7b8d8936714ad/1/0 answers - depth 2
+compute worker asked 45
+facts /worker 63f7b8d8936714ad for 33 Told { parent: 5, asked: 45, at: 1038 }
+reduce worker asked 45 told 5
+finish 33
+settled 33
+exec 34 time 1039 Action /worker/part keeper.keep causal 30 origin 30/63f7b8d8936714ad/2/0 answers - depth 2
+compute part asked 46
+facts /worker/part cbd5557edebee223 for 34 Told { parent: 16, asked: 46, at: 1039 }
+reduce keeper asked 46 told 16
+finish 34
+exec 35 time 1040 Action /worker worker.take causal 34 origin 34/cbd5557edebee223/0/0 answers - depth 3
+compute worker asked 46
+facts /worker 63f7b8d8936714ad for 35 Told { parent: 5, asked: 46, at: 1040 }
+reduce worker asked 46 told 5
+finish 35
+settled 35
+settled 34
+settled 30
+exec 36 time 1041 Action /worker worker.call_part causal 36 origin - answers - depth 1
+compute worker asked 60
+facts /worker 63f7b8d8936714ad for 36 Told { parent: 5, asked: 60, at: 1041 }
+reduce worker asked 60 told 5
+inline /worker/part keeper.keep within 36
+compute part asked 61
+facts /worker/part cbd5557edebee223 for 36 Told { parent: 18, asked: 61, at: 1041 }
+reduce keeper asked 61 told 18
+finish 36
+exec 37 time 1042 Action /worker worker.take causal 36 origin 36/cbd5557edebee223/0/0 answers - depth 2
+compute worker asked 61
+facts /worker 63f7b8d8936714ad for 37 Told { parent: 5, asked: 61, at: 1042 }
+reduce worker asked 61 told 5
+finish 37
+settled 37
+settled 36
+exec 38 time 1043 Event /worker worker.answered causal 38 origin - answers - depth 1
+finish 38
+exec 39 time 1044 Action /worker/part keeper.keep causal 38 origin 38/63f7b8d8936714ad/0/0 answers - depth 2
+compute part asked 70
+facts /worker/part cbd5557edebee223 for 39 Told { parent: 19, asked: 70, at: 1044 }
+reduce keeper asked 70 told 19
+finish 39
+exec 40 time 1045 Action /worker worker.take causal 39 origin 39/cbd5557edebee223/0/0 answers - depth 3
+compute worker asked 70
+facts /worker 63f7b8d8936714ad for 40 Told { parent: 5, asked: 70, at: 1045 }
+reduce worker asked 70 told 5
+finish 40
+settled 40
+settled 39
+exec 41 time 1046 Action /worker worker.take causal 38 origin 38/63f7b8d8936714ad/1/0 answers - depth 2
+compute worker asked 71
+facts /worker 63f7b8d8936714ad for 41 Told { parent: 5, asked: 71, at: 1046 }
+reduce worker asked 71 told 5
+finish 41
+settled 41
+exec 42 time 1047 Action /worker/part keeper.keep causal 38 origin 38/63f7b8d8936714ad/2/0 answers - depth 2
+compute part asked 72
+facts /worker/part cbd5557edebee223 for 42 Told { parent: 21, asked: 72, at: 1047 }
+reduce keeper asked 72 told 21
+finish 42
+exec 43 time 1048 Action /worker worker.take causal 42 origin 42/cbd5557edebee223/0/0 answers - depth 3
+compute worker asked 72
+facts /worker 63f7b8d8936714ad for 43 Told { parent: 5, asked: 72, at: 1048 }
+reduce worker asked 72 told 5
+finish 43
+settled 43
+settled 42
+settled 38
+state limit 5 taken [1, 21, 22, 23, 24, 25, 26, 30, 31, 50, 41, 42, 43, 51, 44, 45, 46, 60, 61, 70, 71, 72] part [24, 26, 51, 44, 46, 61, 70, 72] history [2, 20, 21, 40, 41]

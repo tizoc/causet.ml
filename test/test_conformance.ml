@@ -286,6 +286,105 @@ let root_guards_run_as_in_the_rust_port () =
   let got = String.split_on_char '\n' (guards_trace ()) in
   Alcotest.(check (list string)) "trace" expected got
 
+(* The Rust port's conformance_facts example: when facts are computed and what
+   they are, on every route, and Actions a port sends straight to a child, on
+   the tree of told.ml. [conformance/facts.txt] is that example's output. *)
+let facts_trace () =
+  let open Told in
+  Buffer.clear lines;
+  let start (e : Observe.Execution.t) _ =
+    line "exec %d time %d %s %s %s causal %d origin %s answers %s depth %d" e.meta.id
+      e.meta.time (category e.category) e.path e.kind
+      (Meta.causal_execution_id e.meta)
+      (origin e.meta.origin)
+      (match e.answers with None -> "-" | Some a -> string_of_int a)
+      e.meta.depth
+  in
+  let finish (e : Observe.Execution.t) = line "finish %d" e.meta.id in
+  let settled (e : Observe.Execution.t) = line "settled %d" e.meta.id in
+  let steps =
+    {
+      Observe.none with
+      action_start = start;
+      action_finish = finish;
+      action_settled = settled;
+      effect_start = start;
+      effect_finish = finish;
+      event_start = start;
+      event_finish = finish;
+      event_settled = settled;
+      action_refused =
+        (fun r _ ->
+          line "refused %s %s %s by %s at %d" r.path r.kind (sent r.sent) (by r.by) r.time);
+      inline_action = (fun i _ -> line "inline %s %s within %d" i.path i.kind i.within);
+      facts =
+        (fun i ->
+          line "facts %s %016Lx for %d %s" i.path i.instance i.at
+            (Format.asprintf "%t" i.pp));
+    }
+  in
+  let reg = Registry.create () in
+  Registry.root reg app;
+  Registry.admit reg
+    (Path.child (Path.root app) history_slot)
+    (fun _ _ (Keep n) _ -> n <> 15);
+  let proto =
+    match Registry.freeze reg with
+    | Ok p -> p
+    | Error problems -> failwith (String.concat "; " (List.map problem_message problems))
+  in
+  let sink, inbox = Event_bus.create proto ~worker_capacity:16 in
+  (* Moves on by one at each reading, so the trace tells every reading apart. *)
+  let ticks = ref 1_000 in
+  let clock : Clock.t =
+    {
+      now =
+        (fun () ->
+          incr ticks;
+          !ticks);
+    }
+  in
+  let store = Store.create_exn ~clock proto ~state:empty ~services:() inbox in
+  Store.add_observer store steps;
+  let resolve path = Protocol.resolve_exn proto path in
+  let app_m = resolve (Path.root app) in
+  let worker_m = resolve (Path.child (Path.root app) worker_slot) in
+  let history_m = resolve (Path.child (Path.root app) history_slot) in
+  let spare_m = resolve (Path.child (Path.root app) spare_slot) in
+  let dispatch mount action = ignore (Store.dispatch_exn store mount action) in
+  let drain () = ignore (Store.drain_events store 16) in
+  line "scenario facts";
+  (* From outside, admitted and refused by each check: none are computed for
+     a refused Action. *)
+  dispatch worker_m (Take 1);
+  dispatch worker_m (Take 13);
+  List.iter (fun n -> dispatch history_m (Keep n)) [ 14; 15; 2 ];
+  dispatch spare_m (Keep 3);
+  (* The worker's own queue, its Output straight to a sibling, and its
+     Effect's child; then its answer, straight to the worker's part. *)
+  dispatch worker_m (Spread 20);
+  drain ();
+  (* Queued by the parent. *)
+  dispatch app_m (Send 30);
+  (* Inline, two levels deep, with Outputs lowered inside the calls. *)
+  dispatch app_m (Call 40);
+  drain ();
+  dispatch worker_m (Call_part 60);
+  (* An Event no Effect asked for. *)
+  (match Sink.try_send_to sink worker_m answered_message (Answered 70) with
+  | Ok () -> ()
+  | Error _ -> failwith "the Event was not sent");
+  drain ();
+  let s = Store.state store in
+  line "state limit %d taken %s part %s history %s" s.limit (ints s.worker.taken)
+    (ints s.worker.part) (ints s.history);
+  Buffer.contents lines
+
+let facts_are_computed_as_in_the_rust_port () =
+  let expected = String.split_on_char '\n' (read "conformance/facts.txt") in
+  let got = String.split_on_char '\n' (facts_trace ()) in
+  Alcotest.(check (list string)) "trace" expected got
+
 let () =
   Alcotest.run "conformance"
     [
@@ -303,5 +402,10 @@ let () =
         [
           Alcotest.test_case "root guards run as in the Rust port" `Quick
             root_guards_run_as_in_the_rust_port;
+        ] );
+      ( "facts",
+        [
+          Alcotest.test_case "facts are computed as in the Rust port" `Quick
+            facts_are_computed_as_in_the_rust_port;
         ] );
     ]
